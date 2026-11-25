@@ -8,8 +8,7 @@ import structlog
 from tracehound.connectors.registry import build_connectors
 from tracehound.core.config import Settings
 from tracehound.indexing.pipeline import IngestionPipeline, ensure_collection_ready
-from tracehound.providers.openai_compat import OpenAICompatEmbeddingProvider
-from tracehound.providers.sparse_bm25 import FastEmbedBM25Provider
+from tracehound.providers.factory import build_embedding_provider, build_sparse_provider
 from tracehound.storage.postgres import PostgresStateStore
 from tracehound.storage.qdrant_store import QdrantStore
 
@@ -20,8 +19,8 @@ async def run_worker_loop(settings: Settings, once: bool = False) -> None:
     """Poll enabled connectors on their configured schedules using Postgres advisory locks."""
     state_store = PostgresStateStore(settings.storage.postgres_dsn)
     qdrant = QdrantStore(settings.storage, settings.search)
-    embedder = OpenAICompatEmbeddingProvider(settings.models.embedding)
-    sparse = FastEmbedBM25Provider(settings.models.sparse.model)
+    embedder = build_embedding_provider(settings.models)
+    sparse = build_sparse_provider(settings.models)
     connectors = build_connectors(settings.sources)
     intervals = {s.name: s.schedule_interval_seconds for s in settings.sources if s.enabled}
 

@@ -8,7 +8,7 @@ import uvicorn
 from tracehound.core.config import load_settings
 from tracehound.indexing.pipeline import ensure_collection_ready
 from tracehound.indexing.scheduler import run_worker_loop
-from tracehound.providers.openai_compat import OpenAICompatEmbeddingProvider
+from tracehound.providers.factory import build_embedding_provider
 from tracehound.storage.postgres import PostgresStateStore
 from tracehound.storage.qdrant_store import QdrantStore
 
@@ -16,14 +16,14 @@ app = typer.Typer(help="Tracehound hybrid knowledge & log search CLI.")
 
 
 @app.command("migrate")
-def migrate(config_dir: str = "config") -> None:
+def migrate(config_dir: str | None = None) -> None:
     """Run Postgres migrations and bootstrap/verify Qdrant collection alias."""
     settings = load_settings(config_dir)
     state_store = PostgresStateStore(settings.storage.postgres_dsn)
     state_store.migrate()
 
     qdrant = QdrantStore(settings.storage, settings.search)
-    embedder = OpenAICompatEmbeddingProvider(settings.models.embedding)
+    embedder = build_embedding_provider(settings.models)
     collection = ensure_collection_ready(settings, state_store, qdrant, embedder)
     asyncio.run(embedder.close())
     typer.echo(f"Migrations complete. Active collection: {collection}")
@@ -58,7 +58,7 @@ def serve_mcp(host: str = "0.0.0.0", port: int = 8001) -> None:
 
 @app.command("run-worker")
 def run_worker(
-    config_dir: str = "config",
+    config_dir: str | None = None,
     once: bool = typer.Option(False, "--once", help="Run one sync pass and exit."),
 ) -> None:
     """Run the connector sync scheduler and ingestion pipeline."""
@@ -67,10 +67,11 @@ def run_worker(
 
 
 @app.command("reindex")
-def reindex(config_dir: str = "config") -> None:
+def reindex(config_dir: str | None = None) -> None:
     """Blue/green shadow backfill into a new Qdrant collection for embedding model swaps."""
+    resolved = config_dir or "TRACEHOUND_CONFIG_DIR/config"
     typer.echo(
-        f"Blue/green reindex workflow (config={config_dir}) is scheduled for Phase 4. "
+        f"Blue/green reindex workflow (config={resolved}) is scheduled for Phase 4. "
         "See docs/TRD.md Section 3.2."
     )
     raise typer.Exit(code=0)

@@ -34,6 +34,32 @@ helm upgrade --install tracehound deploy/helm/tracehound \
   -f deploy/helm/tracehound/values.yaml
 ```
 
+## Local Test with Gemini AI Studio & SWE-bench Retrieval
+
+A ready-to-use local testing profile lives in `config/local-gemini/` configured for:
+- **Embeddings**: `gemini-embedding-2` (768d MRL) via Google AI Studio (`GEMINI_API_KEY`)
+- **LLM**: `gemini-4-hydrogen` via Google AI Studio (`GEMINI_API_KEY`)
+- **Data Source**: Local MTEB `SWEbenchCodeRetrieval` parquet dataset at `/home/dev/data/datasets/swebench-retrieval`
+
+```bash
+export GEMINI_API_KEY="your-google-ai-studio-api-key"
+export SWEBENCH_REPOS="pallets/flask"   # Optional: start with 495 Flask files (omit for all 58,058 docs)
+
+docker compose \
+  -f deploy/docker-compose/docker-compose.yml \
+  -f deploy/docker-compose/docker-compose.local-gemini.yml \
+  up --build
+```
+
+Run the SWE-bench retrieval evaluation against your running API:
+
+```bash
+python3 eval/run_swebench_eval.py \
+  --api-url http://localhost:8000 \
+  --dataset-dir /home/dev/data/datasets/swebench-retrieval \
+  --repos pallets/flask
+```
+
 ## Local Development
 
 ```bash
@@ -41,7 +67,11 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
+export TRACEHOUND_CONFIG_DIR=config/local-gemini
+export GEMINI_API_KEY="your-google-ai-studio-api-key"
+export SWEBENCH_REPOS="pallets/flask"
+
 tracehound migrate
-tracehound serve-api --reload
 tracehound run-worker --once
+tracehound serve-api --reload
 ```

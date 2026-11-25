@@ -1,0 +1,15 @@
+# Local benchmark source pointing at the MTEB SWEbenchCodeRetrieval parquet dataset.
+# Tip: Set SWEBENCH_REPOS="pallets/flask" or SWEBENCH_MAX_DOCS="200" for fast smoke tests
+# before indexing the full 58,058-document corpus.
+
+sources:
+  - name: "swebench_retrieval"
+    type: "swebench_retrieval"
+    enabled: true
+    schedule_interval_seconds: 86400
+    config:
+      dataset_dir: "${SWEBENCH_DATASET_DIR:-/home/dev/data/datasets/swebench-retrieval}"
+      corpus_glob: "corpus/test-*.parquet"
+      repos: "${SWEBENCH_REPOS:-}"
+      max_docs: "${SWEBENCH_MAX_DOCS:-}"
+      batch_size: 500

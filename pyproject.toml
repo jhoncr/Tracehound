@@ -23,6 +23,7 @@ dependencies = [
     "typer>=0.12.5",
     "structlog>=24.4.0",
     "tenacity>=9.0.0",
+    "pyarrow>=17.0.0",
 ]
 
 [project.optional-dependencies]

@@ -27,15 +27,30 @@ interface SearchResponse {
   results: SearchHitGroup[];
 }
 
-const SOURCE_TABS = ["all", "kb_postgres", "jira", "slack"] as const;
+const DEFAULT_SOURCE_TABS = ["all", "swebench_retrieval", "kb_postgres", "jira", "slack"];
 
 export function App() {
   const [query, setQuery] = useState("");
+  const [sourceTabs, setSourceTabs] = useState<string[]>(DEFAULT_SOURCE_TABS);
   const [selectedSource, setSelectedSource] = useState<string>("all");
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    fetch("/v1/sources")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const names: string[] = (data?.sources ?? []).map(
+          (s: { source_name: string }) => s.source_name
+        );
+        if (names.length > 0) {
+          setSourceTabs(["all", ...names]);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -112,7 +127,7 @@ export function App() {
           </form>
 
           <div className="flex items-center gap-2 text-xs">
-            {SOURCE_TABS.map((src) => {
+            {sourceTabs.map((src) => {
               const active = selectedSource === src;
               return (
                 <button

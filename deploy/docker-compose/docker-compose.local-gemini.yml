@@ -1,0 +1,44 @@
+# Docker Compose override for local testing with Google AI Studio (GEMINI_API_KEY)
+# and the local SWE-bench retrieval benchmark dataset.
+#
+# Usage:
+#   export GEMINI_API_KEY="your-ai-studio-key"
+#   export SWEBENCH_REPOS="pallets/flask"   # optional subset for quick smoke test
+#   docker compose \
+#     -f deploy/docker-compose/docker-compose.yml \
+#     -f deploy/docker-compose/docker-compose.local-gemini.yml \
+#     up --build
+
+services:
+  migrate:
+    environment:
+      TRACEHOUND_CONFIG_DIR: /app/config/local-gemini
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      SWEBENCH_DATASET_DIR: /data/swebench-retrieval
+      SWEBENCH_REPOS: ${SWEBENCH_REPOS:-}
+      SWEBENCH_MAX_DOCS: ${SWEBENCH_MAX_DOCS:-}
+    volumes:
+      - ../../config:/app/config:ro
+      - ${SWEBENCH_HOST_DIR:-/home/dev/data/datasets/swebench-retrieval}:/data/swebench-retrieval:ro
+
+  api:
+    environment:
+      TRACEHOUND_CONFIG_DIR: /app/config/local-gemini
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      SWEBENCH_DATASET_DIR: /data/swebench-retrieval
+      SWEBENCH_REPOS: ${SWEBENCH_REPOS:-}
+      SWEBENCH_MAX_DOCS: ${SWEBENCH_MAX_DOCS:-}
+    volumes:
+      - ../../config:/app/config:ro
+      - ${SWEBENCH_HOST_DIR:-/home/dev/data/datasets/swebench-retrieval}:/data/swebench-retrieval:ro
+
+  worker:
+    environment:
+      TRACEHOUND_CONFIG_DIR: /app/config/local-gemini
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      SWEBENCH_DATASET_DIR: /data/swebench-retrieval
+      SWEBENCH_REPOS: ${SWEBENCH_REPOS:-}
+      SWEBENCH_MAX_DOCS: ${SWEBENCH_MAX_DOCS:-}
+    volumes:
+      - ../../config:/app/config:ro
+      - ${SWEBENCH_HOST_DIR:-/home/dev/data/datasets/swebench-retrieval}:/data/swebench-retrieval:ro

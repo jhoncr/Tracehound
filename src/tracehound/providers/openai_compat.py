@@ -3,14 +3,35 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from tracehound.core.config import EmbeddingModelConfig, LLMModelConfig, RerankerModelConfig
 from tracehound.providers.base import EmbeddingInput
+
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _is_retryable_http_error(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RETRYABLE_STATUS_CODES
+    return False
+
+
+def _resolve_api_key(configured: str, fallback_env: str = "") -> str:
+    if configured and configured not in {"none", "EMPTY"}:
+        return configured
+    if fallback_env:
+        env_val = os.environ.get(fallback_env, "").strip()
+        if env_val:
+            return env_val
+    return configured
 
 
 def _build_http_client(
@@ -18,14 +39,19 @@ def _build_http_client(
     api_key: str,
     timeout_seconds: float,
     ca_bundle_path: str = "",
+    auth_header: str = "Authorization",
+    auth_prefix: str = "Bearer ",
 ) -> httpx.AsyncClient:
     headers = {"Content-Type": "application/json"}
     if api_key and api_key != "none":
-        headers["Authorization"] = f"Bearer {api_key}"
+        headers[auth_header] = f"{auth_prefix}{api_key}"
 
     verify: bool | str = ca_bundle_path if ca_bundle_path else True
+    # Trailing slash is required by httpx so relative paths ("embeddings", "chat/completions")
+    # preserve base_url path prefixes like /v1 or /v1beta/openai/.
+    normalized_base = base_url.rstrip("/") + "/"
     return httpx.AsyncClient(
-        base_url=base_url.rstrip("/"),
+        base_url=normalized_base,
         headers=headers,
         timeout=httpx.Timeout(timeout_seconds),
         verify=verify,
@@ -34,13 +60,14 @@ def _build_http_client(
 
 
 class OpenAICompatEmbeddingProvider:
-    """Embedding client targeting OpenAI-compatible endpoints (vLLM default)."""
+    """Embedding client targeting OpenAI-compatible endpoints (vLLM, Gemini /v1beta/openai/, etc.)."""
 
     def __init__(self, config: EmbeddingModelConfig) -> None:
         self._config = config
+        api_key = _resolve_api_key(config.api_key, fallback_env="GEMINI_API_KEY")
         self._client = _build_http_client(
             base_url=config.base_url,
-            api_key=config.api_key,
+            api_key=api_key,
             timeout_seconds=config.timeout_seconds,
             ca_bundle_path=config.ca_bundle_path,
         )
@@ -57,6 +84,7 @@ class OpenAICompatEmbeddingProvider:
     def fingerprint(self) -> str:
         raw = json.dumps(
             {
+                "provider": self._config.provider,
                 "model": self._config.model,
                 "dimensions": self._config.dimensions,
                 "query_prefix": self._config.query_prefix,
@@ -70,8 +98,8 @@ class OpenAICompatEmbeddingProvider:
 
     async def _post_embeddings(self, inputs: list[str]) -> list[list[float]]:
         @retry(
-            retry=retry_if_exception_type((httpx.TransportError, httpx.HTTPStatusError)),
-            wait=wait_exponential(multiplier=0.5, min=0.5, max=8),
+            retry=retry_if_exception(_is_retryable_http_error),
+            wait=wait_exponential(multiplier=0.5, min=0.5, max=16),
             stop=stop_after_attempt(max(1, self._config.max_retries)),
             reraise=True,
         )
@@ -80,17 +108,19 @@ class OpenAICompatEmbeddingProvider:
                 "model": self._config.model,
                 "input": inputs,
             }
-            if self._config.dimensions:
+            if self._config.dimensions and self._config.dimensions > 0:
                 payload["dimensions"] = self._config.dimensions
 
             async with self._sem:
-                resp = await self._client.post("/embeddings", json=payload)
-            if resp.status_code in {429, 502, 503, 504}:
-                resp.raise_for_status()
+                resp = await self._client.post("embeddings", json=payload)
             resp.raise_for_status()
             data = resp.json()["data"]
-            data.sort(key=lambda row: row["index"])
-            return [row["embedding"][: self._config.dimensions] for row in data]
+            if data and "index" in data[0]:
+                data.sort(key=lambda row: row["index"])
+            vectors = [row["embedding"] for row in data]
+            if self._config.dimensions and self._config.dimensions > 0:
+                return [vec[: self._config.dimensions] for vec in vectors]
+            return vectors
 
         return await _call()
 
@@ -116,13 +146,14 @@ class OpenAICompatEmbeddingProvider:
 
 
 class OpenAICompatLLMProvider:
-    """Chat completion client targeting OpenAI-compatible endpoints (vLLM default)."""
+    """Chat completion client targeting OpenAI-compatible endpoints (vLLM, Gemini /v1beta/openai/)."""
 
     def __init__(self, config: LLMModelConfig) -> None:
         self._config = config
+        api_key = _resolve_api_key(config.api_key, fallback_env="GEMINI_API_KEY")
         self._client = _build_http_client(
             base_url=config.base_url,
-            api_key=config.api_key,
+            api_key=api_key,
             timeout_seconds=config.timeout_seconds,
             ca_bundle_path=config.ca_bundle_path,
         )
@@ -132,18 +163,27 @@ class OpenAICompatLLMProvider:
         return self._config.model
 
     async def complete(self, system_prompt: str, user_prompt: str) -> str:
-        payload = {
-            "model": self._config.model,
-            "temperature": self._config.temperature,
-            "max_tokens": self._config.max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        resp = await self._client.post("/chat/completions", json=payload)
-        resp.raise_for_status()
-        return str(resp.json()["choices"][0]["message"]["content"])
+        @retry(
+            retry=retry_if_exception(_is_retryable_http_error),
+            wait=wait_exponential(multiplier=0.5, min=0.5, max=16),
+            stop=stop_after_attempt(max(1, self._config.max_retries)),
+            reraise=True,
+        )
+        async def _call() -> str:
+            payload = {
+                "model": self._config.model,
+                "temperature": self._config.temperature,
+                "max_tokens": self._config.max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            resp = await self._client.post("chat/completions", json=payload)
+            resp.raise_for_status()
+            return str(resp.json()["choices"][0]["message"]["content"])
+
+        return await _call()
 
     async def stream_complete(self, system_prompt: str, user_prompt: str) -> AsyncIterator[str]:
         payload = {
@@ -156,16 +196,19 @@ class OpenAICompatLLMProvider:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        async with self._client.stream("POST", "/chat/completions", json=payload) as resp:
+        async with self._client.stream("POST", "chat/completions", json=payload) as resp:
             resp.raise_for_status()
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue
                 chunk = line[6:].strip()
-                if chunk == "[DONE]":
+                if not chunk or chunk == "[DONE]":
                     break
                 event = json.loads(chunk)
-                delta = event["choices"][0].get("delta", {}).get("content")
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {}).get("content")
                 if delta:
                     yield delta
 
@@ -191,7 +234,7 @@ class OpenAICompatRerankerProvider:
             "documents": documents,
             "top_n": min(top_n, len(documents)),
         }
-        resp = await self._client.post("/rerank", json=payload)
+        resp = await self._client.post("rerank", json=payload)
         resp.raise_for_status()
         rows = resp.json().get("results", [])
         return [(int(r["index"]), float(r["relevance_score"])) for r in rows]

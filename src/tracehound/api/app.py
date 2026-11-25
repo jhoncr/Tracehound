@@ -14,12 +14,12 @@ from tracehound.core.config import Settings, load_settings
 from tracehound.core.models import AnswerRequest, AnswerResponse, SearchRequest, SearchResponse
 from tracehound.indexing.pipeline import ensure_collection_ready
 from tracehound.mcp.server import create_mcp_server
-from tracehound.providers.openai_compat import (
-    OpenAICompatEmbeddingProvider,
-    OpenAICompatLLMProvider,
-    OpenAICompatRerankerProvider,
+from tracehound.providers.factory import (
+    build_embedding_provider,
+    build_llm_provider,
+    build_reranker_provider,
+    build_sparse_provider,
 )
-from tracehound.providers.sparse_bm25 import FastEmbedBM25Provider
 from tracehound.search.rag import RAGService
 from tracehound.search.service import SearchService
 from tracehound.storage.postgres import PostgresStateStore
@@ -40,14 +40,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     state_store = PostgresStateStore(cfg.storage.postgres_dsn)
     qdrant = QdrantStore(cfg.storage, cfg.search)
-    embedder = OpenAICompatEmbeddingProvider(cfg.models.embedding)
-    sparse = FastEmbedBM25Provider(cfg.models.sparse.model)
-    llm = OpenAICompatLLMProvider(cfg.models.llm) if cfg.models.llm.enabled else None
-    reranker = (
-        OpenAICompatRerankerProvider(cfg.models.reranker)
-        if cfg.models.reranker.enabled and cfg.models.reranker.base_url
-        else None
-    )
+    embedder = build_embedding_provider(cfg.models)
+    sparse = build_sparse_provider(cfg.models)
+    llm = build_llm_provider(cfg.models)
+    reranker = build_reranker_provider(cfg.models)
 
     search_service = SearchService(cfg, qdrant, embedder, sparse, reranker)
     rag_service = RAGService(search_service, llm)

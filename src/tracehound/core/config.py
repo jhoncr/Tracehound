@@ -78,7 +78,7 @@ class SyncConfig(BaseModel):
 
 
 class EmbeddingModelConfig(BaseModel):
-    provider: Literal["openai_compatible"] = "openai_compatible"
+    provider: Literal["openai_compatible", "gemini_ai_studio"] = "openai_compatible"
     base_url: str = "http://vllm-embed.internal:8000/v1"
     api_key: str = "EMPTY"
     model: str = "google/embeddinggemma-2"
@@ -99,7 +99,7 @@ class SparseModelConfig(BaseModel):
 
 class LLMModelConfig(BaseModel):
     enabled: bool = False
-    provider: Literal["openai_compatible"] = "openai_compatible"
+    provider: Literal["openai_compatible", "gemini_ai_studio"] = "openai_compatible"
     base_url: str = "http://vllm-llm.internal:8000/v1"
     api_key: str = "EMPTY"
     model: str = "Qwen/Qwen2.5-14B-Instruct"
