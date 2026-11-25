@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Environment & Secrets
+.env
+*.env.local
+deploy/docker-compose/.env
+!deploy/docker-compose/.env.example
+
+# Local data / IDE
+.DS_Store
+.idea/
+.vscode/
+*.log
+qdrant_storage/
+postgres_data/

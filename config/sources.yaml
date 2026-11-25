@@ -1,0 +1,39 @@
+# Connector registry configuration.
+# Adding a new source only requires implementing BaseConnector and registering it here.
+
+sources:
+  - name: "kb_postgres"
+    type: "postgres_kb"
+    enabled: true
+    schedule_interval_seconds: 3600
+    config:
+      dsn: "${KB_SOURCE_POSTGRES_DSN:-}"
+      table: "kb_articles"
+      id_column: "id"
+      title_column: "title"
+      content_column: "body_markdown"
+      logs_column: "log_snippets"
+      updated_at_column: "updated_at"
+      url_template: "https://kb.internal/articles/{id}"
+      metadata_columns:
+        - "component"
+        - "status"
+        - "author"
+        - "product_version"
+
+  - name: "jira"
+    type: "jira"
+    enabled: false
+    schedule_interval_seconds: 900
+    config:
+      base_url: "${JIRA_BASE_URL:-https://jira.internal}"
+      api_token: "${JIRA_API_TOKEN:-}"
+      jql_filter: "project in (ENG, OPS)"
+
+  - name: "slack"
+    type: "slack"
+    enabled: false
+    schedule_interval_seconds: 900
+    config:
+      bot_token: "${SLACK_BOT_TOKEN:-}"
+      channel_ids: []

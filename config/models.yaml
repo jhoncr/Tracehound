@@ -1,0 +1,42 @@
+# Swappable model configuration.
+# Default: external GPU cluster managed via vLLM exposing OpenAI-compatible HTTP APIs.
+
+embedding:
+  provider: "openai_compatible"
+  base_url: "${VLLM_EMBEDDING_BASE_URL:-http://vllm-embed.internal:8000/v1}"
+  api_key: "${VLLM_EMBEDDING_API_KEY:-EMPTY}"
+  model: "${VLLM_EMBEDDING_MODEL:-google/embeddinggemma-2}"
+  dimensions: 768                            # Set 512 for MRL truncation to reduce Qdrant RAM
+  batch_size: 64
+  max_concurrency: 4
+  timeout_seconds: 30.0
+  max_retries: 3
+  ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+  # Asymmetric prefixes (used by EmbeddingGemma 2, E5, BGE, etc.; leave blank for symmetric models)
+  query_prefix: "task: search result | query: "
+  document_prefix_template: "title: {title} | text: "
+
+sparse:
+  provider: "fastembed_bm25"                 # Runs locally on CPU; no remote call needed
+  model: "Qdrant/bm25"
+
+llm:
+  enabled: false                             # v1 is search-first; set true to enable single-turn /v1/answer
+  provider: "openai_compatible"
+  base_url: "${VLLM_LLM_BASE_URL:-http://vllm-llm.internal:8000/v1}"
+  api_key: "${VLLM_LLM_API_KEY:-EMPTY}"
+  model: "${VLLM_LLM_MODEL:-Qwen/Qwen2.5-14B-Instruct}"
+  temperature: 0.1
+  max_tokens: 1024
+  timeout_seconds: 60.0
+  max_retries: 2
+  ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+
+reranker:
+  enabled: false                             # Optional cross-encoder stage after RRF
+  provider: "openai_compatible_rerank"
+  base_url: "${VLLM_RERANK_BASE_URL:-}"
+  api_key: "${VLLM_RERANK_API_KEY:-EMPTY}"
+  model: "${VLLM_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}"
+  top_n: 20
+  timeout_seconds: 15.0

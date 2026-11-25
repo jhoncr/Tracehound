@@ -1,0 +1,2 @@
+{"query": "ERR_CONN_REFUSED redis failover", "expected_parent_doc_ids": ["jira:ENG-9912"], "category": "error_code"}
+{"query": "how to rotate TLS certificates on ingress gateway", "expected_parent_doc_ids": ["kb_postgres:KB-4021"], "category": "conceptual"}

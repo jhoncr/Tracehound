@@ -1,0 +1,61 @@
+image:
+  server:
+    repository: registry.internal/tracehound-server
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  web:
+    repository: registry.internal/tracehound-web
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+api:
+  replicaCount: 2
+  port: 8000
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "3Gi"
+
+worker:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+
+web:
+  replicaCount: 2
+  port: 80
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+
+ingress:
+  enabled: true
+  className: nginx
+  host: tracehound.internal
+  tls: []
+
+# Non-secret runtime configuration
+env:
+  TRACEHOUND_ENV: production
+  TRACEHOUND_LOG_LEVEL: INFO
+  TRACEHOUND_AUTH_MODE: api_key
+  QDRANT_URL: "http://qdrant.tracehound.svc.cluster.local:6333"
+  VLLM_EMBEDDING_BASE_URL: "http://vllm-embed.gpu-cluster.svc.cluster.local:8000/v1"
+  VLLM_EMBEDDING_MODEL: "google/embeddinggemma-2"
+  VLLM_LLM_BASE_URL: "http://vllm-llm.gpu-cluster.svc.cluster.local:8000/v1"
+  VLLM_LLM_MODEL: "Qwen/Qwen2.5-14B-Instruct"
+
+# Name of existing Kubernetes Secret containing POSTGRES_DSN, API keys, and connector tokens
+existingSecret: "tracehound-secrets"
