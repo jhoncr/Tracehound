@@ -69,7 +69,7 @@ class SWEBenchRetrievalConnector(BaseConnector):
                 titles = batch.column("title").to_pylist()
                 texts = batch.column("text").to_pylist()
 
-                for raw_id, raw_title, raw_text in zip(ids, titles, texts):
+                for raw_id, raw_title, raw_text in zip(ids, titles, texts, strict=False):
                     external_id = str(raw_id)
                     repo, commit, filepath = parse_swebench_doc_id(external_id)
 
@@ -125,12 +125,18 @@ class SWEBenchRetrievalConnector(BaseConnector):
             total_rows = sum(pq.ParquetFile(f).metadata.num_rows for f in files)
             return HealthStatus(
                 ok=True,
-                detail=f"Found {len(files)} parquet shard(s) ({total_rows} corpus docs) in {dataset_dir}.",
+                detail=(
+                    f"Found {len(files)} parquet shard(s) ({total_rows} corpus docs) "
+                    f"in {dataset_dir}."
+                ),
             )
         except ImportError:
             return HealthStatus(
                 ok=False,
-                detail="pyarrow is required for SWEBenchRetrievalConnector. Install with 'pip install pyarrow'.",
+                detail=(
+                    "pyarrow is required for SWEBenchRetrievalConnector. "
+                    "Install with 'pip install pyarrow'."
+                ),
             )
         except Exception as exc:
             return HealthStatus(ok=False, detail=str(exc))

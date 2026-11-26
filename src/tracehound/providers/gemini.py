@@ -4,22 +4,23 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from tracehound.core.config import EmbeddingModelConfig, LLMModelConfig
-from tracehound.providers.base import EmbeddingInput
+from tracehound.providers.base import EmbeddingInput, ModelHealthStatus
 from tracehound.providers.openai_compat import _build_http_client, _is_retryable_http_error
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def _resolve_gemini_api_key(configured: str) -> str:
-    if configured and configured not in {"none", "EMPTY"}:
-        return configured
+    cleaned = configured.strip()
+    if cleaned and cleaned not in {"none", "EMPTY"}:
+        return cleaned
     for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         val = os.environ.get(env_name, "").strip()
         if val:
@@ -35,7 +36,7 @@ def _normalize_model_resource(model: str) -> str:
 
 
 class GeminiAIStudioEmbeddingProvider:
-    """Native Google AI Studio REST embedding client (supports gemini-embedding-2 & MRL dimensions)."""
+    """Native Google AI Studio REST embedding client (gemini-embedding-2 & MRL dimensions)."""
 
     def __init__(self, config: EmbeddingModelConfig) -> None:
         self._config = config
@@ -126,12 +127,53 @@ class GeminiAIStudioEmbeddingProvider:
         vectors = await self._post_batch([prefixed])
         return vectors[0]
 
+    async def health_check(self) -> ModelHealthStatus:
+        endpoint = self._config.base_url or DEFAULT_GEMINI_BASE_URL
+        model_resource = _normalize_model_resource(self._config.model)
+        start = time.perf_counter()
+        try:
+            resp = await self._client.get(
+                model_resource,
+                timeout=self._config.health_check_timeout_seconds,
+            )
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            if resp.is_success:
+                return ModelHealthStatus(
+                    ok=True,
+                    provider=self._config.provider,
+                    model=self._config.model,
+                    endpoint=endpoint,
+                    model_found=True,
+                    latency_ms=latency_ms,
+                    detail="ok",
+                )
+            return ModelHealthStatus(
+                ok=False,
+                provider=self._config.provider,
+                model=self._config.model,
+                endpoint=endpoint,
+                model_found=False if resp.status_code == 404 else None,
+                latency_ms=latency_ms,
+                detail=f"HTTP {resp.status_code}",
+            )
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            return ModelHealthStatus(
+                ok=False,
+                provider=self._config.provider,
+                model=self._config.model,
+                endpoint=endpoint,
+                model_found=None,
+                latency_ms=latency_ms,
+                detail=str(exc),
+            )
+
     async def close(self) -> None:
         await self._client.aclose()
 
 
 class GeminiAIStudioLLMProvider:
-    """Native Google AI Studio REST chat client (supports gemini-4-hydrogen and other Gemini models)."""
+    """Native Google AI Studio REST chat client (gemini-4-hydrogen and other Gemini models)."""
 
     def __init__(self, config: LLMModelConfig) -> None:
         self._config = config
@@ -207,6 +249,47 @@ class GeminiAIStudioLLMProvider:
                 text = self._extract_text(json.loads(raw))
                 if text:
                     yield text
+
+    async def health_check(self) -> ModelHealthStatus:
+        endpoint = self._config.base_url or DEFAULT_GEMINI_BASE_URL
+        model_resource = _normalize_model_resource(self._config.model)
+        start = time.perf_counter()
+        try:
+            resp = await self._client.get(
+                model_resource,
+                timeout=self._config.health_check_timeout_seconds,
+            )
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            if resp.is_success:
+                return ModelHealthStatus(
+                    ok=True,
+                    provider=self._config.provider,
+                    model=self._config.model,
+                    endpoint=endpoint,
+                    model_found=True,
+                    latency_ms=latency_ms,
+                    detail="ok",
+                )
+            return ModelHealthStatus(
+                ok=False,
+                provider=self._config.provider,
+                model=self._config.model,
+                endpoint=endpoint,
+                model_found=False if resp.status_code == 404 else None,
+                latency_ms=latency_ms,
+                detail=f"HTTP {resp.status_code}",
+            )
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            return ModelHealthStatus(
+                ok=False,
+                provider=self._config.provider,
+                model=self._config.model,
+                endpoint=endpoint,
+                model_found=None,
+                latency_ms=latency_ms,
+                detail=str(exc),
+            )
 
     async def close(self) -> None:
         await self._client.aclose()

@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
+from typing import Any
+
+import structlog
 
 from tracehound.core.models import (
     AnswerCitation,
@@ -14,11 +17,18 @@ from tracehound.core.models import (
 from tracehound.providers.base import LLMProvider
 from tracehound.search.service import SearchService
 
+logger = structlog.get_logger(__name__)
+
 _SYSTEM_PROMPT = (
     "You are Tracehound, an internal engineering search assistant. "
     "Answer the user's question concisely using ONLY the provided context passages. "
     "Cite supporting sources inline using [1], [2], etc. "
     "If the context does not contain enough information, state clearly what is missing."
+)
+
+_NO_RESULTS_MESSAGE = (
+    "No matching documents were found for your query. "
+    "Try broadening your search terms or adjusting active filters."
 )
 
 
@@ -80,6 +90,16 @@ class RAGService:
             ),
             principals=principals,
         )
+        if not search_resp.results:
+            took_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            return AnswerResponse(
+                query=request.query,
+                answer=_NO_RESULTS_MESSAGE,
+                citations=[],
+                model=self._llm.model_name,
+                took_ms=took_ms,
+            )
+
         context_text, citations = _format_context(search_resp.results)
         user_prompt = f"Question: {request.query}\n\nContext:\n{context_text}"
         answer_text = await self._llm.complete(_SYSTEM_PROMPT, user_prompt)
@@ -114,8 +134,19 @@ class RAGService:
             ),
             principals=principals,
         )
+        if not search_resp.results:
+            empty_meta_event: dict[str, Any] = {
+                "type": "citations",
+                "model": self._llm.model_name,
+                "citations": [],
+            }
+            yield f"data: {json.dumps(empty_meta_event)}\n\n"
+            yield f"data: {json.dumps({'type': 'delta', 'text': _NO_RESULTS_MESSAGE})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
         context_text, citations = _format_context(search_resp.results)
-        meta_event = {
+        meta_event: dict[str, Any] = {
             "type": "citations",
             "model": self._llm.model_name,
             "citations": [c.model_dump(mode="json") for c in citations],
@@ -123,7 +154,16 @@ class RAGService:
         yield f"data: {json.dumps(meta_event)}\n\n"
 
         user_prompt = f"Question: {request.query}\n\nContext:\n{context_text}"
-        async for token in self._llm.stream_complete(_SYSTEM_PROMPT, user_prompt):
-            yield f"data: {json.dumps({'type': 'delta', 'text': token})}\n\n"
+        try:
+            async for token in self._llm.stream_complete(_SYSTEM_PROMPT, user_prompt):
+                yield f"data: {json.dumps({'type': 'delta', 'text': token})}\n\n"
+        except Exception as exc:
+            logger.error(
+                "rag_stream_llm_error",
+                error=str(exc),
+                model=self._llm.model_name,
+            )
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
 
         yield f"data: {json.dumps({'type': 'done'})}\n\n"

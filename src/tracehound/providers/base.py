@@ -13,6 +13,17 @@ class EmbeddingInput:
     text: str
 
 
+@dataclass(frozen=True)
+class ModelHealthStatus:
+    ok: bool
+    provider: str
+    model: str
+    endpoint: str
+    model_found: bool | None = None
+    latency_ms: float | None = None
+    detail: str = ""
+
+
 @runtime_checkable
 class EmbeddingProvider(Protocol):
     @property
@@ -28,6 +39,8 @@ class EmbeddingProvider(Protocol):
     async def embed_documents(self, items: list[EmbeddingInput]) -> list[list[float]]: ...
 
     async def embed_query(self, query: str) -> list[float]: ...
+
+    async def health_check(self) -> ModelHealthStatus: ...
 
     async def close(self) -> None: ...
 
@@ -46,13 +59,19 @@ class LLMProvider(Protocol):
 
     async def complete(self, system_prompt: str, user_prompt: str) -> str: ...
 
-    async def stream_complete(self, system_prompt: str, user_prompt: str) -> AsyncIterator[str]: ...
+    def stream_complete(self, system_prompt: str, user_prompt: str) -> AsyncIterator[str]: ...
+
+    async def health_check(self) -> ModelHealthStatus: ...
 
     async def close(self) -> None: ...
 
 
 @runtime_checkable
 class RerankerProvider(Protocol):
-    async def rerank(self, query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]: ...
+    async def rerank(
+        self, query: str, documents: list[str], top_n: int
+    ) -> list[tuple[int, float]]: ...
+
+    async def health_check(self) -> ModelHealthStatus: ...
 
     async def close(self) -> None: ...

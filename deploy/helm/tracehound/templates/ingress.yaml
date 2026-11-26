@@ -1,8 +1,18 @@
 {{- if .Values.ingress.enabled }}
+{{- $defaultAnnotations := dict
+  "nginx.ingress.kubernetes.io/proxy-read-timeout" "120"
+  "nginx.ingress.kubernetes.io/proxy-send-timeout" "120"
+  "nginx.ingress.kubernetes.io/proxy-buffering" "off"
+}}
+{{- $annotations := merge (deepCopy (.Values.ingress.annotations | default dict)) $defaultAnnotations }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ include "tracehound.fullname" . }}
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   {{- if .Values.ingress.tls }}
@@ -17,28 +27,28 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-api
+                name: {{ include "tracehound.fullname" . }}-api
                 port:
                   number: {{ .Values.api.port }}
           - path: /mcp
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-api
+                name: {{ if .Values.mcp.splitDeployment }}{{ include "tracehound.fullname" . }}-mcp{{ else }}{{ include "tracehound.fullname" . }}-api{{ end }}
                 port:
-                  number: {{ .Values.api.port }}
+                  number: {{ if .Values.mcp.splitDeployment }}{{ .Values.mcp.port }}{{ else }}{{ .Values.api.port }}{{ end }}
           - path: /health
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-api
+                name: {{ include "tracehound.fullname" . }}-api
                 port:
                   number: {{ .Values.api.port }}
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-web
+                name: {{ include "tracehound.fullname" . }}-web
                 port:
                   number: {{ .Values.web.port }}
 {{- end }}

@@ -1,37 +1,51 @@
 # Tracehound
 
-Internal hybrid knowledge and log search platform (~10 GB technical text / 5M–6M chunks) combining dense semantic search, BM25 + exact error-code retrieval, and optional single-turn grounded AI summaries.
+Internal hybrid knowledge and log search platform (~10 GB technical text / 5M–6M chunks) combining dense semantic search, BM25 + exact error-code retrieval, optional cross-encoder reranking, and optional single-turn grounded AI summaries.
 
-Exposed via **REST API**, **MCP (Streamable HTTP)**, and a **Glean-style Web GUI**, deployable via **Docker Compose** (VM) or **Kubernetes** (Helm), with swappable **OpenAI-compatible models** (defaulting to an external **vLLM** GPU cluster).
+Exposed via **REST API**, **MCP (Streamable HTTP)**, and a **Glean-style Web GUI**, deployable via **Docker Compose** (VM) or **Kubernetes** (Helm), with swappable **OpenAI-compatible models** targeting an external on-premises **vLLM** GPU cluster.
 
-See the full specification in [docs/TRD.md](docs/TRD.md).
+- Architecture specification: [docs/TRD.md](docs/TRD.md)
+- Enterprise production deployment & operations guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## Architecture Overview
 
-- **Backend (`src/tracehound/`)**: Single CPU-only Python image supporting `serve-api` (REST + `/mcp`), `serve-mcp`, `run-worker`, `migrate`, and `reindex`.
-- **Web GUI (`web/`)**: Search-first React + TypeScript + Tailwind SPA served by Nginx.
-- **Persistence**: **Qdrant** (dense `int8` + sparse BM25 + collection aliases) and **PostgreSQL** (watermarks, document hash registry, advisory locks, DLQ).
-- **Models**: External vLLM cluster via OpenAI-compatible HTTP APIs (`/v1/embeddings`, optional `/v1/chat/completions`, optional `/v1/rerank`), configured in `config/models.yaml`.
+- **Backend (`src/tracehound/`)**: Hardened, non-root (UID `10001`) CPU-only Python image supporting:
+  - `tracehound serve-api` — REST API (`/v1/*`), `/health/live`, `/health/ready`, `/metrics`, and authenticated `/mcp`
+  - `tracehound serve-mcp` — Dedicated MCP-only server for split deployments
+  - `tracehound run-worker` — Incremental connector ingestion, batched vLLM embedding, DLQ retries, and on-demand sync execution
+  - `tracehound migrate` — PostgreSQL schema & Qdrant collection bootstrap
+  - `tracehound reindex` / `tracehound rollback` — Zero-downtime blue/green Qdrant collection alias swaps
+  - `tracehound check-models` — Preflight connectivity & model check for Postgres, Qdrant, and on-prem vLLM endpoints
+  - `tracehound api-key create|list|revoke` — SHA-256 hashed PostgreSQL-backed API key management
+- **Web GUI (`web/`)**: Search-first React + TypeScript + Tailwind SPA + Admin ops console served by unprivileged Nginx (port `8080`, `/nginx-health`).
+- **Persistence**: **Qdrant** (dense `int8` + sparse BM25 + collection aliases) and **PostgreSQL** (connection-pooled state, watermarks, document hashes, advisory locks, `api_keys`, `sync_requests`, `sync_dlq`).
+- **Models**: External on-prem vLLM cluster via OpenAI-compatible HTTP/HTTPS + optional mTLS (`/v1/embeddings`, optional `/v1/chat/completions`, optional `/v1/rerank`), with enterprise defaults in `config/production/`.
 
 ## Quick Start (Docker Compose)
 
 ```bash
 cp deploy/docker-compose/.env.example deploy/docker-compose/.env
-# Edit .env with your vLLM cluster URLs and credentials
-docker compose -f deploy/docker-compose/docker-compose.yml up --build
+# Edit .env with your on-prem vLLM cluster URLs, auth mode, and credentials
+docker compose -f deploy/docker-compose/docker-compose.yml up -d --build
+
+# Run preflight check against Postgres, Qdrant, and vLLM endpoints
+docker compose -f deploy/docker-compose/docker-compose.yml exec api tracehound check-models
 ```
 
 - Web GUI: `http://localhost:8080`
 - REST API Docs: `http://localhost:8000/docs`
 - MCP Endpoint (Streamable HTTP): `http://localhost:8000/mcp`
+- Prometheus Metrics: `http://localhost:8000/metrics`
 - Qdrant Dashboard: `http://localhost:6333/dashboard`
 
-## Kubernetes Deployment (Helm)
+## Production Kubernetes Deployment (Helm)
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for full enterprise setup (vLLM serving flags, internal CA/mTLS, OIDC SSO, API keys, HPA/PDB, NetworkPolicy, ServiceMonitor, and blue/green reindexing).
 
 ```bash
 helm upgrade --install tracehound deploy/helm/tracehound \
   --namespace tracehound --create-namespace \
-  -f deploy/helm/tracehound/values.yaml
+  -f deploy/helm/tracehound/values-production.example.yaml
 ```
 
 ## Local Test with Gemini AI Studio & SWE-bench Retrieval
@@ -72,6 +86,7 @@ export GEMINI_API_KEY="your-google-ai-studio-api-key"
 export SWEBENCH_REPOS="pallets/flask"
 
 tracehound migrate
+tracehound check-models
 tracehound run-worker --once
 tracehound serve-api --reload
 ```

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import ssl
 import uuid
 from datetime import datetime
 from typing import Any
@@ -24,14 +26,24 @@ class QdrantStore:
     def __init__(self, storage_config: StorageConfig, search_config: SearchConfig) -> None:
         self._storage = storage_config
         self._search = search_config
-        self._client = QdrantClient(
-            url=storage_config.qdrant_url,
-            api_key=storage_config.qdrant_api_key or None,
-        )
+        client_kwargs: dict[str, Any] = {
+            "url": storage_config.qdrant_url,
+            "api_key": storage_config.qdrant_api_key or None,
+            "timeout": max(1, int(math.ceil(storage_config.qdrant_timeout_seconds))),
+            "prefer_grpc": storage_config.qdrant_prefer_grpc,
+        }
+        if storage_config.qdrant_ca_bundle_path:
+            client_kwargs["verify"] = ssl.create_default_context(
+                cafile=storage_config.qdrant_ca_bundle_path
+            )
+        self._client = QdrantClient(**client_kwargs)
 
     @property
     def alias_name(self) -> str:
         return self._storage.qdrant_alias
+
+    def close(self) -> None:
+        self._client.close()
 
     def ping(self) -> bool:
         try:
@@ -40,8 +52,19 @@ class QdrantStore:
         except Exception:
             return False
 
+    def list_collections(self) -> list[str]:
+        response = self._client.get_collections()
+        return [c.name for c in response.collections]
+
+    def delete_collection(self, collection_name: str) -> None:
+        self._client.delete_collection(collection_name=collection_name)
+
+    def count_points(self, collection_name: str) -> int:
+        result = self._client.count(collection_name=collection_name, exact=True)
+        return int(result.count)
+
     def ensure_collection(self, collection_name: str, dense_size: int) -> None:
-        """Create a physical collection with int8 scalar quantization, BM25 IDF, and payload indexes."""
+        """Create a physical collection with int8 quantization, BM25 IDF, and payload indexes."""
         if not self._client.collection_exists(collection_name):
             self._client.create_collection(
                 collection_name=collection_name,
@@ -98,19 +121,27 @@ class QdrantStore:
     def swap_alias(self, collection_name: str, alias_name: str | None = None) -> None:
         """Atomically point the active alias to a physical collection."""
         target_alias = alias_name or self.alias_name
-        self._client.update_collection_aliases(
-            change_aliases_operations=[
+        existing_aliases = self._client.get_aliases()
+        alias_exists = any(
+            alias.alias_name == target_alias for alias in (existing_aliases.aliases or [])
+        )
+
+        operations: list[Any] = []
+        if alias_exists:
+            operations.append(
                 models.DeleteAliasOperation(
                     delete_alias=models.DeleteAlias(alias_name=target_alias)
-                ),
-                models.CreateAliasOperation(
-                    create_alias=models.CreateAlias(
-                        collection_name=collection_name,
-                        alias_name=target_alias,
-                    )
-                ),
-            ]
+                )
+            )
+        operations.append(
+            models.CreateAliasOperation(
+                create_alias=models.CreateAlias(
+                    collection_name=collection_name,
+                    alias_name=target_alias,
+                )
+            )
         )
+        self._client.update_collection_aliases(change_aliases_operations=operations)
 
     def upsert_versioned_chunks(
         self,
@@ -125,7 +156,7 @@ class QdrantStore:
             return
         parent_doc_id = chunks[0].parent_doc_id
         points: list[models.PointStruct] = []
-        for chunk, dense, sparse in zip(chunks, dense_vectors, sparse_vectors):
+        for chunk, dense, sparse in zip(chunks, dense_vectors, sparse_vectors, strict=True):
             point_id = str(
                 uuid.uuid5(
                     _POINT_NAMESPACE,
@@ -313,7 +344,12 @@ class QdrantStore:
 
         # Exact error-code / ticket-ID boost branch so stemmers never bury exact matches.
         if exact_tokens:
-            exact_conditions = list(query_filter.must) if query_filter and query_filter.must else []
+            exact_conditions: list[models.Condition] = []
+            if query_filter and query_filter.must:
+                if isinstance(query_filter.must, list):
+                    exact_conditions.extend(query_filter.must)
+                else:
+                    exact_conditions.append(query_filter.must)
             exact_conditions.append(
                 models.FieldCondition(
                     key="exact_tokens",

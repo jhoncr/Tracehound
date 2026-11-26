@@ -1,0 +1,76 @@
+# Enterprise Production Model Configuration — Separate On-Prem vLLM GPU Cluster
+# Activate with: TRACEHOUND_CONFIG_DIR=/app/config/production
+#
+# Tracehound communicates over HTTP/HTTPS with dedicated on-prem vLLM deployments:
+#   1. Embedding cluster  -> POST /v1/embeddings
+#   2. Chat LLM cluster   -> POST /v1/chat/completions (streaming SSE)
+#   3. Reranker cluster   -> POST /v1/rerank (optional cross-encoder stage)
+
+embedding:
+  provider: "openai_compatible"
+  base_url: "${VLLM_EMBEDDING_BASE_URL:-https://vllm-embed.internal:8000/v1}"
+  api_key: "${VLLM_EMBEDDING_API_KEY:-EMPTY}"
+  model: "${VLLM_EMBEDDING_MODEL:-google/embeddinggemma-2}"
+  dimensions: "${VLLM_EMBEDDING_DIMENSIONS:-768}"
+  # Safe default for vLLM: keep send_dimensions=false because many vLLM embedding models
+  # reject the OpenAI `dimensions` parameter with HTTP 400. Enable only for Matryoshka (MRL)
+  # models when your vLLM version supports server-side `dimensions`; otherwise Tracehound
+  # performs client-side MRL truncation + L2 normalization via truncate_dimensions/normalize_embeddings.
+  send_dimensions: "${VLLM_EMBEDDING_SEND_DIMENSIONS:-false}"
+  truncate_dimensions: "${VLLM_EMBEDDING_TRUNCATE_DIMENSIONS:-true}"
+  normalize_embeddings: "${VLLM_EMBEDDING_NORMALIZE:-true}"
+  encoding_format: "${VLLM_EMBEDDING_ENCODING_FORMAT:-}"
+  # Passed to vLLM to avoid HTTP 400 on long log chunks; set <= model's --max-model-len.
+  truncate_prompt_tokens: "${VLLM_EMBEDDING_TRUNCATE_PROMPT_TOKENS:-2048}"
+  batch_size: "${VLLM_EMBEDDING_BATCH_SIZE:-64}"
+  max_concurrency: "${VLLM_EMBEDDING_MAX_CONCURRENCY:-4}"
+  max_connections: "${VLLM_EMBEDDING_MAX_CONNECTIONS:-32}"
+  timeout_seconds: "${VLLM_EMBEDDING_TIMEOUT_SECONDS:-30.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_EMBEDDING_MAX_RETRIES:-3}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
+  ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"
+  # Asymmetric prefixes (EmbeddingGemma-2 / E5 / BGE). Clear for symmetric models.
+  query_prefix: "${VLLM_EMBEDDING_QUERY_PREFIX:-task: search result | query: }"
+  document_prefix_template: "${VLLM_EMBEDDING_DOC_PREFIX:-title: {title} | text: }"
+
+sparse:
+  provider: "fastembed_bm25"                 # CPU-local sparse encoder (cached in FASTEMBED_CACHE_PATH)
+  model: "Qdrant/bm25"
+
+llm:
+  enabled: "${VLLM_LLM_ENABLED:-true}"       # Set false for pure search-only deployments
+  provider: "openai_compatible"
+  base_url: "${VLLM_LLM_BASE_URL:-https://vllm-llm.internal:8000/v1}"
+  api_key: "${VLLM_LLM_API_KEY:-EMPTY}"
+  model: "${VLLM_LLM_MODEL:-Qwen/Qwen2.5-14B-Instruct}"
+  temperature: "${VLLM_LLM_TEMPERATURE:-0.1}"
+  max_tokens: "${VLLM_LLM_MAX_TOKENS:-1024}"
+  max_concurrency: "${VLLM_LLM_MAX_CONCURRENCY:-8}"
+  max_connections: "${VLLM_LLM_MAX_CONNECTIONS:-32}"
+  timeout_seconds: "${VLLM_LLM_TIMEOUT_SECONDS:-60.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_LLM_MAX_RETRIES:-2}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
+  ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"
+
+reranker:
+  enabled: "${VLLM_RERANK_ENABLED:-false}"   # Optional vLLM /v1/rerank cross-encoder stage after RRF
+  provider: "openai_compatible_rerank"
+  base_url: "${VLLM_RERANK_BASE_URL:-https://vllm-rerank.internal:8000/v1}"
+  api_key: "${VLLM_RERANK_API_KEY:-EMPTY}"
+  model: "${VLLM_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}"
+  top_n: "${VLLM_RERANK_TOP_N:-20}"
+  max_concurrency: "${VLLM_RERANK_MAX_CONCURRENCY:-8}"
+  max_connections: "${VLLM_RERANK_MAX_CONNECTIONS:-16}"
+  timeout_seconds: "${VLLM_RERANK_TIMEOUT_SECONDS:-15.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_RERANK_MAX_RETRIES:-2}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
+  ca_bundle_path: "${VLLM_RERANK_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"

@@ -1,56 +1,110 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-api
+  name: {{ include "tracehound.fullname" . }}-api
   labels:
-    app.kubernetes.io/name: tracehound
+    {{- include "tracehound.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
 spec:
+  {{- if not .Values.api.autoscaling.enabled }}
   replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: tracehound
+      {{- include "tracehound.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: api
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: tracehound
+        {{- include "tracehound.labels" . | nindent 8 }}
         app.kubernetes.io/component: api
+      annotations:
+        checksum/env: {{ include (print $.Template.BasePath "/configmap-env.yaml") . | sha256sum }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-config.yaml") . | sha256sum }}
+        {{- with .Values.api.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      serviceAccountName: {{ include "tracehound.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds | default 30 }}
+      securityContext:
+        {{- include "tracehound.serverPodSecurityContext" . | nindent 8 }}
+      {{- if .Values.migrate.enabled }}
       initContainers:
         - name: migrate
           image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
           imagePullPolicy: {{ .Values.image.server.pullPolicy }}
           command: ["tracehound", "migrate"]
+          securityContext:
+            {{- include "tracehound.serverContainerSecurityContext" . | nindent 12 }}
           envFrom:
-            - configMapRef:
-                name: {{ .Release.Name }}-env
-            - secretRef:
-                name: {{ .Values.existingSecret }}
+            {{- include "tracehound.serverEnvFrom" . | nindent 12 }}
+          volumeMounts:
+            {{- include "tracehound.serverVolumeMounts" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrate.resources | nindent 12 }}
+      {{- end }}
       containers:
         - name: api
           image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
           imagePullPolicy: {{ .Values.image.server.pullPolicy }}
           command: ["tracehound", "serve-api", "--host", "0.0.0.0", "--port", "{{ .Values.api.port }}"]
+          securityContext:
+            {{- include "tracehound.serverContainerSecurityContext" . | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.api.port }}
+              protocol: TCP
           envFrom:
-            - configMapRef:
-                name: {{ .Release.Name }}-env
-            - secretRef:
-                name: {{ .Values.existingSecret }}
+            {{- include "tracehound.serverEnvFrom" . | nindent 12 }}
+          volumeMounts:
+            {{- include "tracehound.serverVolumeMounts" . | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ .Values.api.preStopSleepSeconds | default 5 }}"]
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /health/live
               port: http
-            initialDelaySeconds: 10
             periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /health/ready
+              path: {{ if .Values.api.readinessCheckModels }}/health/ready?check_models=true{{ else }}/health/ready{{ end }}
               port: http
-            initialDelaySeconds: 10
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
+      volumes:
+        {{- include "tracehound.serverVolumes" . | nindent 8 }}
+      {{- with .Values.api.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

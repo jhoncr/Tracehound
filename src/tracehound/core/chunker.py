@@ -12,7 +12,8 @@ _EXACT_TOKEN_RE = re.compile(
 )
 
 _LOG_TIMESTAMP_RE = re.compile(
-    r"^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|\[\d{4}-\d{2}-\d{2}|\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
+    r"^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"|\[\d{4}-\d{2}-\d{2}|\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
 )
 
 _MD_HEADER_RE = re.compile(r"(?m)^#{1,4}\s+")
@@ -96,7 +97,11 @@ def _split_log_block(log_text: str, target_tokens: int, overlap_lines: int) -> l
 
     for line in lines:
         is_boundary = bool(_LOG_TIMESTAMP_RE.match(line)) or line == ""
-        if buf and buf_len + len(line) + 1 > target_chars and (is_boundary or buf_len > target_chars * 1.25):
+        if (
+            buf
+            and buf_len + len(line) + 1 > target_chars
+            and (is_boundary or buf_len > target_chars * 1.25)
+        ):
             chunks.append("\n".join(buf).strip())
             buf = buf[-overlap_lines:] if overlap_lines > 0 else []
             buf_len = sum(len(x) + 1 for x in buf)

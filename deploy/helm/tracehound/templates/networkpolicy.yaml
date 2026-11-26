@@ -1,0 +1,150 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tracehound.fullname" . }}
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tracehound.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow intra-release traffic (e.g. web nginx -> api)
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "tracehound.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        {{- if .Values.mcp.splitDeployment }}
+        - protocol: TCP
+          port: {{ .Values.mcp.port }}
+        {{- end }}
+    # Allow traffic from the Ingress controller namespace
+    {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        - protocol: TCP
+          port: {{ .Values.web.port }}
+        {{- if .Values.mcp.splitDeployment }}
+        - protocol: TCP
+          port: {{ .Values.mcp.port }}
+        {{- end }}
+    {{- end }}
+    # Allow Prometheus scraping of /metrics
+    {{- if .Values.networkPolicy.monitoringNamespaceSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        {{- if .Values.mcp.splitDeployment }}
+        - protocol: TCP
+          port: {{ .Values.mcp.port }}
+        {{- end }}
+    {{- end }}
+  egress:
+    # Allow intra-release communication (web -> api)
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tracehound.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        {{- if .Values.mcp.splitDeployment }}
+        - protocol: TCP
+          port: {{ .Values.mcp.port }}
+        {{- end }}
+    # Allow CoreDNS / kube-dns resolution
+    - to:
+        {{- if .Values.networkPolicy.dnsNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow egress to PostgreSQL
+    {{- if or .Values.networkPolicy.postgres.cidrs .Values.networkPolicy.postgres.namespaceSelector .Values.networkPolicy.postgres.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.postgres.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $pgPeer := dict }}
+        {{- if .Values.networkPolicy.postgres.namespaceSelector }}
+        {{- $_ := set $pgPeer "namespaceSelector" .Values.networkPolicy.postgres.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.postgres.podSelector }}
+        {{- $_ := set $pgPeer "podSelector" .Values.networkPolicy.postgres.podSelector }}
+        {{- end }}
+        {{- if $pgPeer }}
+        {{- list $pgPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgres.port | default 5432 }}
+    {{- end }}
+    # Allow egress to Qdrant
+    {{- if or .Values.networkPolicy.qdrant.cidrs .Values.networkPolicy.qdrant.namespaceSelector .Values.networkPolicy.qdrant.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.qdrant.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $qdrantPeer := dict }}
+        {{- if .Values.networkPolicy.qdrant.namespaceSelector }}
+        {{- $_ := set $qdrantPeer "namespaceSelector" .Values.networkPolicy.qdrant.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.qdrant.podSelector }}
+        {{- $_ := set $qdrantPeer "podSelector" .Values.networkPolicy.qdrant.podSelector }}
+        {{- end }}
+        {{- if $qdrantPeer }}
+        {{- list $qdrantPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.qdrant.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Allow egress to external on-prem vLLM GPU cluster (CIDRs and/or in-cluster GPU namespace)
+    {{- if or .Values.networkPolicy.vllmCluster.cidrs .Values.networkPolicy.vllmCluster.namespaceSelector .Values.networkPolicy.vllmCluster.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.vllmCluster.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $vllmPeer := dict }}
+        {{- if .Values.networkPolicy.vllmCluster.namespaceSelector }}
+        {{- $_ := set $vllmPeer "namespaceSelector" .Values.networkPolicy.vllmCluster.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.vllmCluster.podSelector }}
+        {{- $_ := set $vllmPeer "podSelector" .Values.networkPolicy.vllmCluster.podSelector }}
+        {{- end }}
+        {{- if $vllmPeer }}
+        {{- list $vllmPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.vllmCluster.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

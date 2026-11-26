@@ -1,0 +1,222 @@
+# Enterprise Production Helm Values Example — Kubernetes + External On-Prem vLLM GPU Cluster
+#
+# Usage:
+#   1. Create the required Secrets & CA ConfigMap in namespace `tracehound`:
+#        kubectl create namespace tracehound
+#        kubectl -n tracehound create configmap corp-root-ca --from-file=ca.crt=/path/to/corp-ca.pem
+#        kubectl -n tracehound create secret tls vllm-mtls-client --cert=client.crt --key=client.key
+#        kubectl -n tracehound create secret generic tracehound-secrets \
+#          --from-literal=POSTGRES_DSN='postgresql://tracehound:STRONG_PASS@pg.internal:5432/tracehound?sslmode=verify-full&sslrootcert=/etc/tracehound/certs/ca.crt' \
+#          --from-literal=QDRANT_API_KEY='STRONG_QDRANT_KEY' \
+#          --from-literal=TRACEHOUND_ADMIN_API_KEY='th_admin_REPLACE_ME' \
+#          --from-literal=VLLM_EMBEDDING_API_KEY='vllm-embed-token' \
+#          --from-literal=VLLM_LLM_API_KEY='vllm-llm-token' \
+#          --from-literal=JIRA_API_TOKEN='jira-pat-token'
+#   2. Deploy:
+#        helm upgrade --install tracehound deploy/helm/tracehound \
+#          --namespace tracehound \
+#          -f deploy/helm/tracehound/values-production.example.yaml
+
+imagePullSecrets:
+  - name: internal-registry-creds
+
+image:
+  server:
+    repository: registry.corp.internal/platform/tracehound-server
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  web:
+    repository: registry.corp.internal/platform/tracehound-web
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+
+api:
+  replicaCount: 3
+  port: 8000
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  readinessCheckModels: false
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "4Gi"
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 65
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: true
+    minAvailable: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: api
+
+worker:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 60
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "6Gi"
+
+# Split MCP into a dedicated Deployment so heavy IDE/agent traffic is isolated from Web search API
+mcp:
+  splitDeployment: true
+  replicaCount: 2
+  port: 8001
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+web:
+  replicaCount: 2
+  port: 8080
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+ingress:
+  enabled: true
+  className: nginx
+  host: search.corp.internal
+  annotations:
+    cert-manager.io/cluster-issuer: corp-vault-issuer
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  tls:
+    - secretName: tracehound-ingress-tls
+      hosts:
+        - search.corp.internal
+
+# Internal enterprise PKI + mTLS to external on-prem vLLM GPU cluster
+tls:
+  caBundleConfigMap: "corp-root-ca"
+  caBundleKey: "ca.crt"
+  injectCaBundleEnv: true
+  clientCertSecret: "vllm-mtls-client"
+  injectClientCertEnv: true
+
+env:
+  TRACEHOUND_CONFIG_DIR: "/app/config/production"
+  TRACEHOUND_ENV: "production"
+  TRACEHOUND_LOG_LEVEL: "INFO"
+  TRACEHOUND_JSON_LOGS: "true"
+  CORS_ORIGINS: "https://search.corp.internal"
+  CORS_ALLOW_CREDENTIALS: "false"
+
+  # Enterprise OIDC / SSO (switch to "api_key" if using DB-backed API keys only)
+  TRACEHOUND_AUTH_MODE: "oidc"
+  OIDC_ISSUER: "https://sso.corp.internal/realms/engineering"
+  OIDC_JWKS_URL: "https://sso.corp.internal/realms/engineering/protocol/openid-connect/certs"
+  OIDC_AUDIENCE: "tracehound"
+  OIDC_ALGORITHMS: "RS256,ES256"
+  OIDC_PRINCIPAL_CLAIM: "groups"
+  OIDC_ADMIN_GROUPS: "tracehound-admins,platform-sre"
+
+  # Storage pooling & Qdrant TLS
+  POSTGRES_POOL_MIN_SIZE: "4"
+  POSTGRES_POOL_MAX_SIZE: "24"
+  QDRANT_URL: "https://qdrant.tracehound.svc.cluster.local:6333"
+  QDRANT_TIMEOUT_SECONDS: "30.0"
+
+  # Separate On-Prem vLLM GPU Cluster endpoints (TLS + mTLS)
+  VLLM_EMBEDDING_BASE_URL: "https://vllm-embed.gpu.corp.internal:8000/v1"
+  VLLM_EMBEDDING_MODEL: "google/embeddinggemma-2"
+  VLLM_EMBEDDING_DIMENSIONS: "768"
+  VLLM_EMBEDDING_SEND_DIMENSIONS: "false"
+  VLLM_EMBEDDING_TRUNCATE_DIMENSIONS: "true"
+  VLLM_EMBEDDING_NORMALIZE: "true"
+  VLLM_EMBEDDING_TRUNCATE_PROMPT_TOKENS: "2048"
+  VLLM_EMBEDDING_BATCH_SIZE: "64"
+  VLLM_EMBEDDING_MAX_CONCURRENCY: "8"
+
+  VLLM_LLM_ENABLED: "true"
+  VLLM_LLM_BASE_URL: "https://vllm-llm.gpu.corp.internal:8000/v1"
+  VLLM_LLM_MODEL: "Qwen/Qwen2.5-14B-Instruct"
+  VLLM_LLM_MAX_CONCURRENCY: "16"
+  VLLM_LLM_TIMEOUT_SECONDS: "60.0"
+
+  VLLM_RERANK_ENABLED: "true"
+  VLLM_RERANK_BASE_URL: "https://vllm-rerank.gpu.corp.internal:8000/v1"
+  VLLM_RERANK_MODEL: "BAAI/bge-reranker-v2-m3"
+  VLLM_RERANK_TOP_N: "20"
+
+  # Enabled Connectors
+  SOURCE_KB_ENABLED: "true"
+  SOURCE_JIRA_ENABLED: "true"
+  JIRA_BASE_URL: "https://jira.corp.internal"
+  JIRA_JQL_FILTER: "project in (ENG, OPS, SRE)"
+  SOURCE_SLACK_ENABLED: "false"
+  CONNECTOR_CA_BUNDLE_PATH: "/etc/tracehound/certs/ca.crt"
+
+existingSecret: "tracehound-secrets"
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    labels:
+      release: kube-prometheus-stack
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ingress-nginx
+  monitoringNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: monitoring
+  postgres:
+    port: 5432
+    cidrs:
+      - "10.20.40.0/24"
+  qdrant:
+    ports:
+      - 6333
+      - 6334
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: qdrant
+  vllmCluster:
+    ports:
+      - 8000
+      - 443
+    cidrs:
+      - "10.30.0.0/16"
+  extraEgress:
+    # Allow egress to internal SSO IdP and Jira over HTTPS
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

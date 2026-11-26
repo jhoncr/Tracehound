@@ -16,7 +16,7 @@ from tracehound.providers.gemini import (
 
 
 def test_local_gemini_profile_loads_correctly(monkeypatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-ai-studio-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-ai-studio-key    ")
     settings = load_settings(Path("config/local-gemini"))
 
     assert settings.models.embedding.provider == "gemini_ai_studio"
@@ -31,6 +31,8 @@ def test_local_gemini_profile_loads_correctly(monkeypatch) -> None:
     llm = build_llm_provider(settings.models)
     assert isinstance(embedder, GeminiAIStudioEmbeddingProvider)
     assert isinstance(llm, GeminiAIStudioLLMProvider)
+    assert embedder._client.headers["x-goog-api-key"] == "test-ai-studio-key"
+    assert llm._client.headers["x-goog-api-key"] == "test-ai-studio-key"
     assert embedder.fingerprint().startswith("gemini_embedding_2_768d_")
 
 
@@ -45,3 +47,19 @@ def test_swebench_connector_registered_and_parses_ids() -> None:
     connectors = build_connectors(settings.sources)
     assert "swebench_retrieval" in connectors
     assert isinstance(connectors["swebench_retrieval"], SWEBenchRetrievalConnector)
+
+
+def test_scheduler_runs_initial_sync_when_uptime_below_interval() -> None:
+    from tracehound.indexing.scheduler import _is_source_due
+
+    last_run: dict[str, float] = {}
+    assert _is_source_due(
+        "swebench_retrieval", now=100.0, last_run=last_run, interval_seconds=86400, once=False
+    )
+    last_run["swebench_retrieval"] = 100.0
+    assert not _is_source_due(
+        "swebench_retrieval", now=200.0, last_run=last_run, interval_seconds=86400, once=False
+    )
+    assert _is_source_due(
+        "swebench_retrieval", now=86500.0, last_run=last_run, interval_seconds=86400, once=False
+    )

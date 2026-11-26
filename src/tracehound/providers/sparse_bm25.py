@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from tracehound.core.models import SparseVector
 
 
@@ -9,12 +11,15 @@ class FastEmbedBM25Provider:
     def __init__(self, model_name: str = "Qdrant/bm25") -> None:
         self._model_name = model_name
         self._model = None
+        self._lock = threading.Lock()
 
     def _get_model(self):
         if self._model is None:
-            from fastembed import SparseTextEmbedding
+            with self._lock:
+                if self._model is None:
+                    from fastembed import SparseTextEmbedding
 
-            self._model = SparseTextEmbedding(model_name=self._model_name)
+                    self._model = SparseTextEmbedding(model_name=self._model_name)
         return self._model
 
     def embed_documents(self, texts: list[str]) -> list[SparseVector]:

@@ -6,37 +6,64 @@ embedding:
   base_url: "${VLLM_EMBEDDING_BASE_URL:-http://vllm-embed.internal:8000/v1}"
   api_key: "${VLLM_EMBEDDING_API_KEY:-EMPTY}"
   model: "${VLLM_EMBEDDING_MODEL:-google/embeddinggemma-2}"
-  dimensions: 768                            # Set 512 for MRL truncation to reduce Qdrant RAM
-  batch_size: 64
-  max_concurrency: 4
-  timeout_seconds: 30.0
-  max_retries: 3
+  dimensions: "${VLLM_EMBEDDING_DIMENSIONS:-768}"
+  # Many on-prem vLLM embedding models return HTTP 400 if `dimensions` is sent in the request body.
+  # Keep false unless your vLLM server & MRL model explicitly support server-side `dimensions`.
+  send_dimensions: "${VLLM_EMBEDDING_SEND_DIMENSIONS:-false}"
+  truncate_dimensions: "${VLLM_EMBEDDING_TRUNCATE_DIMENSIONS:-true}"
+  normalize_embeddings: "${VLLM_EMBEDDING_NORMALIZE:-true}"
+  encoding_format: "${VLLM_EMBEDDING_ENCODING_FORMAT:-}"
+  # Set <= model max_model_len (e.g., 2048 for EmbeddingGemma-2, 512 for BGE-large, 8192 for BGE-M3).
+  truncate_prompt_tokens: "${VLLM_EMBEDDING_TRUNCATE_PROMPT_TOKENS:-2048}"
+  batch_size: "${VLLM_EMBEDDING_BATCH_SIZE:-64}"
+  max_concurrency: "${VLLM_EMBEDDING_MAX_CONCURRENCY:-4}"
+  max_connections: "${VLLM_EMBEDDING_MAX_CONNECTIONS:-32}"
+  timeout_seconds: "${VLLM_EMBEDDING_TIMEOUT_SECONDS:-30.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_EMBEDDING_MAX_RETRIES:-3}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
   ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"
   # Asymmetric prefixes (used by EmbeddingGemma 2, E5, BGE, etc.; leave blank for symmetric models)
-  query_prefix: "task: search result | query: "
-  document_prefix_template: "title: {title} | text: "
+  query_prefix: "${VLLM_EMBEDDING_QUERY_PREFIX:-task: search result | query: }"
+  document_prefix_template: "${VLLM_EMBEDDING_DOC_PREFIX:-title: {title} | text: }"
 
 sparse:
   provider: "fastembed_bm25"                 # Runs locally on CPU; no remote call needed
   model: "Qdrant/bm25"
 
 llm:
-  enabled: false                             # v1 is search-first; set true to enable single-turn /v1/answer
+  enabled: "${VLLM_LLM_ENABLED:-false}"      # v1 default is search-first; set true to enable /v1/answer
   provider: "openai_compatible"
   base_url: "${VLLM_LLM_BASE_URL:-http://vllm-llm.internal:8000/v1}"
   api_key: "${VLLM_LLM_API_KEY:-EMPTY}"
   model: "${VLLM_LLM_MODEL:-Qwen/Qwen2.5-14B-Instruct}"
-  temperature: 0.1
-  max_tokens: 1024
-  timeout_seconds: 60.0
-  max_retries: 2
+  temperature: "${VLLM_LLM_TEMPERATURE:-0.1}"
+  max_tokens: "${VLLM_LLM_MAX_TOKENS:-1024}"
+  max_concurrency: "${VLLM_LLM_MAX_CONCURRENCY:-8}"
+  max_connections: "${VLLM_LLM_MAX_CONNECTIONS:-32}"
+  timeout_seconds: "${VLLM_LLM_TIMEOUT_SECONDS:-60.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_LLM_MAX_RETRIES:-2}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
   ca_bundle_path: "${MODEL_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"
 
 reranker:
-  enabled: false                             # Optional cross-encoder stage after RRF
+  enabled: "${VLLM_RERANK_ENABLED:-false}"   # Optional cross-encoder stage after RRF
   provider: "openai_compatible_rerank"
   base_url: "${VLLM_RERANK_BASE_URL:-}"
   api_key: "${VLLM_RERANK_API_KEY:-EMPTY}"
   model: "${VLLM_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}"
-  top_n: 20
-  timeout_seconds: 15.0
+  top_n: "${VLLM_RERANK_TOP_N:-20}"
+  max_concurrency: "${VLLM_RERANK_MAX_CONCURRENCY:-8}"
+  max_connections: "${VLLM_RERANK_MAX_CONNECTIONS:-16}"
+  timeout_seconds: "${VLLM_RERANK_TIMEOUT_SECONDS:-15.0}"
+  health_check_timeout_seconds: "${VLLM_HEALTH_CHECK_TIMEOUT_SECONDS:-5.0}"
+  max_retries: "${VLLM_RERANK_MAX_RETRIES:-2}"
+  verify_ssl: "${MODEL_VERIFY_SSL:-true}"
+  ca_bundle_path: "${VLLM_RERANK_CA_BUNDLE_PATH:-}"
+  client_cert_path: "${MODEL_CLIENT_CERT_PATH:-}"
+  client_key_path: "${MODEL_CLIENT_KEY_PATH:-}"

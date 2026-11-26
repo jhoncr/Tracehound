@@ -1,34 +1,35 @@
 apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ .Release.Name }}-env
-data:
-  {{- range $k, $v := .Values.env }}
-  {{ $k }}: {{ $v | quote }}
-  {{- end }}
----
-apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-api
+  name: {{ include "tracehound.fullname" . }}-api
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
 spec:
+  type: ClusterIP
   selector:
-    app.kubernetes.io/name: tracehound
+    {{- include "tracehound.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: api
   ports:
     - name: http
       port: {{ .Values.api.port }}
       targetPort: http
+      protocol: TCP
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-web
+  name: {{ include "tracehound.fullname" . }}-web
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
 spec:
+  type: ClusterIP
   selector:
-    app.kubernetes.io/name: tracehound
+    {{- include "tracehound.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: web
   ports:
     - name: http
       port: {{ .Values.web.port }}
       targetPort: http
+      protocol: TCP

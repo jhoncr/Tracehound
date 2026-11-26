@@ -1,0 +1,21 @@
+{{- if include "tracehound.hasConfigOverrides" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tracehound.fullname" . }}-config
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+data:
+  {{- if .Values.configFiles.appYaml }}
+  app.yaml: |-
+    {{- .Values.configFiles.appYaml | nindent 4 }}
+  {{- end }}
+  {{- if .Values.configFiles.modelsYaml }}
+  models.yaml: |-
+    {{- .Values.configFiles.modelsYaml | nindent 4 }}
+  {{- end }}
+  {{- if .Values.configFiles.sourcesYaml }}
+  sources.yaml: |-
+    {{- .Values.configFiles.sourcesYaml | nindent 4 }}
+  {{- end }}
+{{- end }}

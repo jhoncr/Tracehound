@@ -1,0 +1,40 @@
+# Git & local environments
+.git
+.gitignore
+.venv
+venv
+env
+
+# Python caches & build artifacts
+__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+*.egg-info
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Node / Web build artifacts (built cleanly inside web-builder stage)
+web/node_modules
+web/dist
+web/.vite
+
+# Local secrets & environment files
+.env
+.env.*
+deploy/docker-compose/.env
+deploy/docker-compose/*.env
+
+# Tests, evaluations, and docs not needed in runtime images
+tests
+eval
+docs
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.idea
+.vscode

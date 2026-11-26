@@ -2,20 +2,40 @@ app:
   name: "tracehound"
   environment: "${TRACEHOUND_ENV:-development}"
   log_level: "${TRACEHOUND_LOG_LEVEL:-INFO}"
+  json_logs: "${TRACEHOUND_JSON_LOGS:-true}"
   host: "0.0.0.0"
   port: 8000
+  cors_origins: "${CORS_ORIGINS:-}"
+  cors_allow_credentials: "${CORS_ALLOW_CREDENTIALS:-false}"
+  request_timeout_seconds: "${TRACEHOUND_REQUEST_TIMEOUT_SECONDS:-30.0}"
+  metrics_enabled: "${TRACEHOUND_METRICS_ENABLED:-true}"
+  metrics_require_auth: "${TRACEHOUND_METRICS_REQUIRE_AUTH:-false}"
 
 auth:
   mode: "${TRACEHOUND_AUTH_MODE:-none}"     # none | api_key | oidc
   acl_enforcement: false                    # v1 uses internal-wide public:internal access
   default_principals:
     - "public:internal"
+  oidc_issuer: "${OIDC_ISSUER:-}"
+  oidc_jwks_url: "${OIDC_JWKS_URL:-}"
+  oidc_audience: "${OIDC_AUDIENCE:-}"
+  oidc_algorithms: "${OIDC_ALGORITHMS:-RS256,ES256}"
+  oidc_principal_claim: "${OIDC_PRINCIPAL_CLAIM:-groups}"
+  oidc_admin_groups: "${OIDC_ADMIN_GROUPS:-}"
+  oidc_jwks_cache_ttl_seconds: "${OIDC_JWKS_CACHE_TTL_SECONDS:-3600}"
+  oidc_ca_bundle_path: "${OIDC_CA_BUNDLE_PATH:-}"
 
 storage:
   postgres_dsn: "${POSTGRES_DSN:-postgresql://tracehound:tracehound@localhost:5432/tracehound}"
+  postgres_pool_min_size: "${POSTGRES_POOL_MIN_SIZE:-2}"
+  postgres_pool_max_size: "${POSTGRES_POOL_MAX_SIZE:-16}"
+  postgres_connect_timeout_seconds: "${POSTGRES_CONNECT_TIMEOUT_SECONDS:-10.0}"
   qdrant_url: "${QDRANT_URL:-http://localhost:6333}"
   qdrant_api_key: "${QDRANT_API_KEY:-}"
   qdrant_alias: "${QDRANT_ALIAS:-tracehound_active}"
+  qdrant_timeout_seconds: "${QDRANT_TIMEOUT_SECONDS:-30.0}"
+  qdrant_prefer_grpc: "${QDRANT_PREFER_GRPC:-false}"
+  qdrant_ca_bundle_path: "${QDRANT_CA_BUNDLE_PATH:-}"
 
 chunking:
   prose_target_tokens: 512
@@ -35,3 +55,4 @@ sync:
   overlap_window_seconds: 120
   batch_size: 32
   dlq_max_retries: 5
+  poll_interval_seconds: "${SYNC_POLL_INTERVAL_SECONDS:-15}"

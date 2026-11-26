@@ -1,0 +1,64 @@
+# Enterprise Production Application Configuration
+# Activate with: TRACEHOUND_CONFIG_DIR=/app/config/production
+# All secrets MUST be supplied via environment variables or Kubernetes Secrets.
+
+app:
+  name: "tracehound"
+  environment: "${TRACEHOUND_ENV:-production}"
+  log_level: "${TRACEHOUND_LOG_LEVEL:-INFO}"
+  json_logs: "${TRACEHOUND_JSON_LOGS:-true}"
+  host: "0.0.0.0"
+  port: 8000
+  # Explicit comma-separated allowlist of web origins (never use '*' with credentials in production).
+  cors_origins: "${CORS_ORIGINS:-https://tracehound.internal}"
+  cors_allow_credentials: "${CORS_ALLOW_CREDENTIALS:-false}"
+  request_timeout_seconds: "${TRACEHOUND_REQUEST_TIMEOUT_SECONDS:-30.0}"
+  metrics_enabled: "${TRACEHOUND_METRICS_ENABLED:-true}"
+  metrics_require_auth: "${TRACEHOUND_METRICS_REQUIRE_AUTH:-false}"
+
+auth:
+  # Supported modes: api_key | oidc (do not use 'none' in production)
+  mode: "${TRACEHOUND_AUTH_MODE:-api_key}"
+  acl_enforcement: "${TRACEHOUND_ACL_ENFORCEMENT:-false}"
+  default_principals: "${TRACEHOUND_DEFAULT_PRINCIPALS:-public:internal}"
+  oidc_issuer: "${OIDC_ISSUER:-}"
+  oidc_jwks_url: "${OIDC_JWKS_URL:-}"
+  oidc_audience: "${OIDC_AUDIENCE:-}"
+  oidc_algorithms: "${OIDC_ALGORITHMS:-RS256,ES256}"
+  oidc_principal_claim: "${OIDC_PRINCIPAL_CLAIM:-groups}"
+  oidc_admin_groups: "${OIDC_ADMIN_GROUPS:-}"
+  oidc_jwks_cache_ttl_seconds: "${OIDC_JWKS_CACHE_TTL_SECONDS:-3600}"
+  oidc_ca_bundle_path: "${OIDC_CA_BUNDLE_PATH:-}"
+
+storage:
+  # Must be supplied via secret env var (e.g. postgresql://user:pass@pg-host:5432/tracehound?sslmode=require)
+  postgres_dsn: "${POSTGRES_DSN:-}"
+  postgres_pool_min_size: "${POSTGRES_POOL_MIN_SIZE:-4}"
+  postgres_pool_max_size: "${POSTGRES_POOL_MAX_SIZE:-20}"
+  postgres_connect_timeout_seconds: "${POSTGRES_CONNECT_TIMEOUT_SECONDS:-10.0}"
+  qdrant_url: "${QDRANT_URL:-http://qdrant.tracehound.svc.cluster.local:6333}"
+  qdrant_api_key: "${QDRANT_API_KEY:-}"
+  qdrant_alias: "${QDRANT_ALIAS:-tracehound_active}"
+  qdrant_timeout_seconds: "${QDRANT_TIMEOUT_SECONDS:-30.0}"
+  qdrant_prefer_grpc: "${QDRANT_PREFER_GRPC:-false}"
+  qdrant_ca_bundle_path: "${QDRANT_CA_BUNDLE_PATH:-}"
+
+chunking:
+  prose_target_tokens: 512
+  prose_overlap_tokens: 64
+  log_target_tokens: 400
+  log_overlap_lines: 3
+
+search:
+  default_limit: 10
+  max_limit: 50
+  group_size: 3
+  prefetch_limit: 75
+  dense_oversampling: 2.0
+  dense_rescore: true
+
+sync:
+  overlap_window_seconds: 120
+  batch_size: 32
+  dlq_max_retries: 5
+  poll_interval_seconds: "${SYNC_POLL_INTERVAL_SECONDS:-15}"

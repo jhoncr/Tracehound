@@ -1,6 +1,13 @@
 apiVersion: v2
 name: tracehound
-description: Hybrid knowledge and log search platform (REST API, MCP, Glean-style Web GUI)
+description: Enterprise hybrid knowledge and log search platform (REST API, MCP, Glean-style Web GUI) for on-prem vLLM clusters
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
+keywords:
+  - search
+  - rag
+  - vllm
+  - qdrant
+  - mcp
+home: https://github.com/tracehound/tracehound

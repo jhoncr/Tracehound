@@ -1,3 +1,8 @@
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
 image:
   server:
     repository: registry.internal/tracehound-server
@@ -8,9 +13,29 @@ image:
     tag: "0.1.0"
     pullPolicy: IfNotPresent
 
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+  annotations: {}
+
+migrate:
+  enabled: true
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
 api:
   replicaCount: 2
   port: 8000
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  readinessCheckModels: false
+  podAnnotations: {}
   resources:
     requests:
       cpu: "500m"
@@ -18,9 +43,29 @@ api:
     limits:
       cpu: "2"
       memory: "3Gi"
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
 
 worker:
   replicaCount: 1
+  terminationGracePeriodSeconds: 60
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  podAnnotations: {}
   resources:
     requests:
       cpu: "500m"
@@ -28,10 +73,44 @@ worker:
     limits:
       cpu: "2"
       memory: "4Gi"
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+mcp:
+  # When true, deploys a dedicated `tracehound serve-mcp` Deployment & Service
+  # and routes Ingress `/mcp` traffic to it instead of the main API service.
+  splitDeployment: false
+  replicaCount: 2
+  port: 8001
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "2Gi"
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: false
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 web:
   replicaCount: 2
-  port: 80
+  port: 8080
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  podAnnotations: {}
   resources:
     requests:
       cpu: "100m"
@@ -39,23 +118,111 @@ web:
     limits:
       cpu: "500m"
       memory: "256Mi"
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
 
 ingress:
   enabled: true
   className: nginx
   host: tracehound.internal
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
   tls: []
 
-# Non-secret runtime configuration
+# Enterprise TLS / mTLS mounts for internal PKI and on-prem vLLM GPU clusters
+tls:
+  # Existing ConfigMap containing your internal root/intermediate CA PEM bundle
+  caBundleConfigMap: ""
+  caBundleKey: "ca.crt"
+  # Automatically set MODEL_CA_BUNDLE_PATH / VLLM_RERANK_CA_BUNDLE_PATH / OIDC_CA_BUNDLE_PATH / QDRANT_CA_BUNDLE_PATH
+  # when caBundleConfigMap is provided (unless explicitly overridden in `env`).
+  injectCaBundleEnv: true
+  # Existing kubernetes.io/tls Secret containing tls.crt and tls.key for mTLS to vLLM
+  clientCertSecret: ""
+  injectClientCertEnv: true
+
+# Optional inline YAML config overrides mounted into server pods (api, worker, migrate, mcp).
+# Provide any subset of appYaml, modelsYaml, sourcesYaml; omitted keys fall back to image files.
+configFiles:
+  mountPath: "/app/config/production"
+  appYaml: ""
+  modelsYaml: ""
+  sourcesYaml: ""
+
+# Non-secret runtime environment variables (rendered into <fullname>-env ConfigMap)
 env:
-  TRACEHOUND_ENV: production
-  TRACEHOUND_LOG_LEVEL: INFO
-  TRACEHOUND_AUTH_MODE: api_key
+  TRACEHOUND_CONFIG_DIR: "/app/config/production"
+  TRACEHOUND_ENV: "production"
+  TRACEHOUND_LOG_LEVEL: "INFO"
+  TRACEHOUND_JSON_LOGS: "true"
+  TRACEHOUND_AUTH_MODE: "api_key"
+  CORS_ORIGINS: "https://tracehound.internal"
   QDRANT_URL: "http://qdrant.tracehound.svc.cluster.local:6333"
+  QDRANT_TIMEOUT_SECONDS: "30.0"
   VLLM_EMBEDDING_BASE_URL: "http://vllm-embed.gpu-cluster.svc.cluster.local:8000/v1"
   VLLM_EMBEDDING_MODEL: "google/embeddinggemma-2"
+  VLLM_EMBEDDING_DIMENSIONS: "768"
+  VLLM_EMBEDDING_SEND_DIMENSIONS: "false"
+  VLLM_EMBEDDING_TRUNCATE_PROMPT_TOKENS: "2048"
+  VLLM_LLM_ENABLED: "true"
   VLLM_LLM_BASE_URL: "http://vllm-llm.gpu-cluster.svc.cluster.local:8000/v1"
   VLLM_LLM_MODEL: "Qwen/Qwen2.5-14B-Instruct"
+  VLLM_RERANK_ENABLED: "false"
 
-# Name of existing Kubernetes Secret containing POSTGRES_DSN, API keys, and connector tokens
+# Name of existing Kubernetes Secret containing POSTGRES_DSN, QDRANT_API_KEY,
+# TRACEHOUND_ADMIN_API_KEY, VLLM_*_API_KEY, and connector credentials.
 existingSecret: "tracehound-secrets"
+
+# Optional Prometheus Operator ServiceMonitor for /metrics
+metrics:
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    # Optional Secret reference when TRACEHOUND_METRICS_REQUIRE_AUTH=true
+    bearerTokenSecret: {}
+
+# Optional Kubernetes NetworkPolicy restricting ingress and egress
+networkPolicy:
+  enabled: false
+  ingressControllerNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ingress-nginx
+  monitoringNamespaceSelector: {}
+  dnsNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: kube-system
+  postgres:
+    port: 5432
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  qdrant:
+    ports:
+      - 6333
+      - 6334
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  vllmCluster:
+    ports:
+      - 8000
+      - 443
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  extraEgress: []

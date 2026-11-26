@@ -1,0 +1,47 @@
+{{- if .Values.api.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "tracehound.fullname" . }}-api
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  minAvailable: {{ .Values.api.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "tracehound.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+{{- end }}
+{{- if .Values.web.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "tracehound.fullname" . }}-web
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  minAvailable: {{ .Values.web.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "tracehound.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+{{- end }}
+{{- if and .Values.mcp.splitDeployment .Values.mcp.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "tracehound.fullname" . }}-mcp
+  labels:
+    {{- include "tracehound.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+spec:
+  minAvailable: {{ .Values.mcp.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "tracehound.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: mcp
+{{- end }}
