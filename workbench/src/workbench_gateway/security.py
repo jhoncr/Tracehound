@@ -80,18 +80,36 @@ STRICT_SPA_CSP = (
 PYODIDE_SANDBOX_PATH = "/pyodide-sandbox.html"
 
 
-def build_pyodide_sandbox_csp(pyodide_asset_prefix: str = "/assets/pyodide/") -> str:
-    """Build restricted CSP for the null-origin Pyodide sandbox iframe helper."""
+def build_pyodide_sandbox_csp(
+    pyodide_asset_prefix: str = "/assets/pyodide/",
+    *,
+    request_origin: str | None = None,
+) -> str:
+    """Build restricted CSP for the null-origin Pyodide sandbox iframe helper.
+
+    When ``request_origin`` is provided (e.g. ``https://workbench.corp.internal``),
+    includes the exact origin-qualified ``{origin}{prefix}`` source so an opaque
+    ``null``-origin ``<iframe sandbox="allow-scripts">`` can fetch self-hosted
+    Pyodide WASM/wheel assets while remaining blocked from ``/gw/*`` and all
+    other origins.
+    """
     prefix = pyodide_asset_prefix.strip() or "/assets/pyodide/"
     if not prefix.startswith("/"):
         prefix = "/" + prefix
     if not prefix.endswith("/"):
         prefix = prefix + "/"
+
+    asset_sources = prefix
+    if request_origin:
+        origin_clean = request_origin.rstrip("/")
+        if origin_clean.startswith(("http://", "https://")) and " " not in origin_clean:
+            asset_sources = f"{prefix} {origin_clean}{prefix}"
+
     return (
         f"default-src 'none'; "
-        f"script-src {prefix} 'wasm-unsafe-eval' 'unsafe-inline'; "
-        f"worker-src blob: {prefix}; "
-        f"connect-src {prefix}; "
+        f"script-src {asset_sources} blob: 'wasm-unsafe-eval' 'unsafe-inline'; "
+        f"worker-src blob: {asset_sources}; "
+        f"connect-src {asset_sources}; "
         f"object-src 'none'; "
         f"base-uri 'none'; "
         f"frame-ancestors 'self';"
@@ -764,9 +782,13 @@ class GatewaySecurityHeadersMiddleware:
         self._app = app
         self._config = config
         self._metrics = metrics
-        self._pyodide_csp = build_pyodide_sandbox_csp(
-            config.security.pyodide_asset_prefix
-        ).encode("latin-1")
+        self._pyodide_prefix = (
+            config.security.pyodide_asset_prefix.strip() or "/assets/pyodide/"
+        )
+        if not self._pyodide_prefix.startswith("/"):
+            self._pyodide_prefix = "/" + self._pyodide_prefix
+        if not self._pyodide_prefix.endswith("/"):
+            self._pyodide_prefix = self._pyodide_prefix + "/"
         self._spa_csp = STRICT_SPA_CSP.encode("latin-1")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -781,6 +803,10 @@ class GatewaySecurityHeadersMiddleware:
         scope.setdefault("state", {})["request_id"] = request_id
 
         is_pyodide_sandbox = path == PYODIDE_SANDBOX_PATH
+        is_pyodide_static_asset = path.startswith(self._pyodide_prefix) and method in (
+            "GET",
+            "HEAD",
+        )
         is_gateway_or_ops = (
             path == "/gw"
             or path.startswith("/gw/")
@@ -788,6 +814,28 @@ class GatewaySecurityHeadersMiddleware:
             or path == "/metrics"
         )
         is_immutable_asset = path.startswith("/assets/")
+        pyodide_csp_bytes: bytes | None = None
+        if is_pyodide_sandbox:
+            client_info = scope.get("client")
+            peer_host = client_info[0] if client_info else None
+            trust_proxy = bool(
+                self._config.security.trust_x_forwarded_for
+                and _ip_in_networks(
+                    _parse_ip(peer_host or ""),
+                    _parse_networks(self._config.security.trusted_proxies),
+                )
+            )
+            expected_origin = _build_effective_origin(
+                scheme=str(scope.get("scheme", "http")),
+                host_header=_get_header(raw_headers, "host"),
+                forwarded_proto=_get_header(raw_headers, "x-forwarded-proto"),
+                forwarded_host=_get_header(raw_headers, "x-forwarded-host"),
+                trust_proxy_headers=trust_proxy,
+            )
+            pyodide_csp_bytes = build_pyodide_sandbox_csp(
+                self._pyodide_prefix,
+                request_origin=expected_origin,
+            ).encode("latin-1")
         start = time.perf_counter()
         status_code_holder = [500]
 
@@ -821,7 +869,8 @@ class GatewaySecurityHeadersMiddleware:
 
                 if is_pyodide_sandbox:
                     _set(b"x-frame-options", b"SAMEORIGIN", overwrite=True)
-                    _set(b"content-security-policy", self._pyodide_csp, overwrite=True)
+                    assert pyodide_csp_bytes is not None
+                    _set(b"content-security-policy", pyodide_csp_bytes, overwrite=True)
                     _set(b"cache-control", b"no-cache", overwrite=True)
                 else:
                     _set(b"x-frame-options", b"DENY", overwrite=True)
@@ -834,6 +883,12 @@ class GatewaySecurityHeadersMiddleware:
                             b"public, max-age=31536000, immutable",
                             overwrite=True,
                         )
+                        # Read-only immutable Pyodide WASM/wheel files are fetched from the
+                        # opaque null-origin sandboxed iframe (which sends Origin: null).
+                        # Never emit ACAO on /gw/* or HTML routes.
+                        if is_pyodide_static_asset:
+                            _set(b"access-control-allow-origin", b"*", overwrite=True)
+                            _set(b"cross-origin-resource-policy", b"cross-origin", overwrite=True)
 
                 message = {**message, "headers": out_headers}
             await send(message)

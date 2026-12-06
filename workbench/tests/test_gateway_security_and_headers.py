@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -328,16 +329,28 @@ async def test_spa_security_headers_csp_pyodide_sandbox_and_cache_rules(
         assert sandbox_resp.headers["x-frame-options"] == "SAMEORIGIN"
         sandbox_csp = sandbox_resp.headers["content-security-policy"]
         assert "frame-ancestors 'self'" in sandbox_csp
-        assert "connect-src /assets/pyodide/" in sandbox_csp
+        assert "connect-src /assets/pyodide/ https://workbench.corp.internal/assets/pyodide/;" in sandbox_csp
         assert "connect-src 'self'" not in sandbox_csp
         assert "/assets/pyodide/" in sandbox_csp
         assert "'wasm-unsafe-eval'" in sandbox_csp
 
-        # /assets/* gets immutable long-term cache header
+        # /assets/* gets immutable long-term cache header (and no ACAO on regular JS assets)
         asset_resp = await client.get("/assets/main.123456.js")
         assert asset_resp.status_code == 200
         assert asset_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
         assert asset_resp.headers["x-frame-options"] == "DENY"
+        assert "access-control-allow-origin" not in asset_resp.headers
+
+        # Static Pyodide WASM/JS under /assets/pyodide/* allows null-origin iframe fetches
+        # (never emitted on /gw/* or regular routes)
+        pyodide_dir = Path(base_config.server.static_dir) / "assets" / "pyodide"
+        pyodide_dir.mkdir(parents=True, exist_ok=True)
+        (pyodide_dir / "pyodide.js").write_text("// pyodide stub", encoding="utf-8")
+        py_asset = await client.get("/assets/pyodide/pyodide.js", headers={"Origin": "null"})
+        assert py_asset.status_code == 200
+        assert py_asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert py_asset.headers.get("access-control-allow-origin") == "*"
+        assert py_asset.headers.get("cross-origin-resource-policy") == "cross-origin"
 
         # Missing /assets/* returns 404 (not index.html) and is not cached immutable
         missing_asset = await client.get("/assets/missing.js")

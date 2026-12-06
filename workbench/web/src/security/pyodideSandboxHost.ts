@@ -777,8 +777,9 @@ export class PyodideIframeExecutor implements ExecutionProvider {
     iframe.style.height = "0";
     iframe.style.border = "0";
 
-    const usesDefaultAssetsPath = new URL(resolvedBaseUrl).pathname.endsWith("/assets/pyodide/");
-    if (this.useSrcDoc === true || (!usesDefaultAssetsPath && this.useSrcDoc !== false)) {
+    // Prefer srcdoc with exact origin-qualified CSP for reliable null-origin
+    // execution across all browsers unless caller explicitly opts into src URL.
+    if (this.useSrcDoc !== false) {
       iframe.srcdoc = buildPyodideSandboxSrcDoc(resolvedBaseUrl);
     } else {
       iframe.src = this.sandboxHtmlUrl;
