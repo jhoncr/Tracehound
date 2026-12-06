@@ -1,3 +1,6 @@
+# untracked dir
+untracked
+
 # Python
 __pycache__/
 *.py[cod]
@@ -13,9 +16,13 @@ build/
 .coverage
 
 # Node / Web
+node_modules/
 web/node_modules/
 web/dist/
 web/.vite/
+workbench/web/node_modules/
+workbench/web/dist/
+workbench/web/.vite/
 
 # Environment & Secrets
 .env

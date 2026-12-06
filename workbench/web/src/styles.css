@@ -1,0 +1,32 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased selection:bg-indigo-100 selection:text-indigo-900;
+  }
+}
+
+/* Subtle scrollbars for dark log, code & Pyodide terminal panes */
+.log-scroll::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+
+.log-scroll::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+.log-scroll::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+.log-scroll::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}

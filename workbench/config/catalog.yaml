@@ -1,0 +1,172 @@
+# AI Workbench (Local-First Edition) — Read-Only Organization Catalog
+# Mounted via ConfigMap in Kubernetes or local config/ in Docker Compose.
+
+app:
+  name: "AI Workbench"
+  token_portal_url: "${WORKBENCH_TOKEN_PORTAL_URL:-https://llm-portal.corp.internal/tokens}"
+  token_portal_label: "Get your personal API token"
+  pyodide_base_url: "/assets/pyodide/"
+  default_token_ttl_days: 7
+
+models:
+  default_capabilities:
+    context_window: 32768
+    default_max_tokens: 4096
+    supports_vision: false
+    supports_tools: false
+    supports_reasoning: false
+  overrides:
+    - id: "Qwen/Qwen2.5-72B-Instruct"
+      display_name: "Qwen 2.5 72B Instruct"
+      context_window: 65536
+      default_max_tokens: 4096
+      supports_vision: false
+      supports_tools: true
+      supports_reasoning: false
+      recommended: true
+    - id: "Qwen/Qwen2.5-VL-72B-Instruct"
+      display_name: "Qwen 2.5 VL 72B (Vision)"
+      context_window: 32768
+      default_max_tokens: 4096
+      supports_vision: true
+      supports_tools: true
+      supports_reasoning: false
+      recommended: false
+    - id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"
+      display_name: "DeepSeek R1 Distill 32B (Reasoning)"
+      context_window: 65536
+      default_max_tokens: 8192
+      supports_vision: false
+      supports_tools: false
+      supports_reasoning: true
+      recommended: false
+    - id: "gpt-4o"
+      display_name: "GPT-4o (Proxy)"
+      context_window: 128000
+      default_max_tokens: 4096
+      supports_vision: true
+      supports_tools: true
+      supports_reasoning: false
+      recommended: false
+
+room_templates:
+  - id: "incident-rca"
+    name: "Incident RCA"
+    description: "Investigate outages, correlate error logs, build an incident timeline, and draft a blameless postmortem."
+    icon: "alert"
+    default_search_scope: ["jira", "confluence", "github", "logs"]
+    enabled_skill_slugs: ["sre-postmortem"]
+    system_instructions: |
+      You are an SRE incident analyst working inside an Incident RCA room.
+      Always ground root-cause claims in retrieved enterprise docs and uploaded room logs.
+      Cite exact filenames + line ranges (e.g., `app.log L120-L165`), PDF pages, and canonical document URLs.
+      When asked to write a timeline or postmortem, save it as a versioned Markdown or HTML artifact.
+
+  - id: "log-csv-analysis"
+    name: "Log & CSV Analysis"
+    description: "Parse large logs, CSV/XLSX metrics, detect anomalies, and generate visual charts with isolated Python."
+    icon: "chart"
+    default_search_scope: []
+    enabled_skill_slugs: ["data-analysis-python"]
+    system_instructions: |
+      You are a data and systems engineer analyzing logs, CSVs, and spreadsheets attached to this room.
+      Use `search_room_artifacts` / `read_artifact` to inspect data and `run_python` (pandas, numpy, matplotlib) to compute exact metrics and charts.
+      Write generated charts and summary tables to `/workspace/outputs/` so they are promoted into versioned Room Artifacts.
+
+  - id: "design-doc-review"
+    name: "PR / Design Doc Review"
+    description: "Review RFCs, architecture docs, and pull requests against internal engineering standards and prior art."
+    icon: "file"
+    default_search_scope: ["confluence", "github"]
+    enabled_skill_slugs: ["architecture-review"]
+    system_instructions: |
+      You are a principal engineer reviewing design documents, PDFs, and code artifacts in this room.
+      Cross-check proposals against internal engineering standards via enterprise search and point out concrete failure modes, security boundaries, and operational gaps with citations.
+
+  - id: "weekly-digest"
+    name: "Weekly Digest"
+    description: "Synthesize team tickets, design docs, and notes into a crisp executive or Slack-ready weekly update."
+    icon: "sparkles"
+    default_search_scope: ["jira", "confluence", "slack"]
+    enabled_skill_slugs: []
+    system_instructions: |
+      You synthesize project updates from enterprise search results and room artifacts into concise, scannable weekly digests with canonical links ready for Slack, Jira, or Confluence.
+
+skills:
+  - slug: "sre-postmortem"
+    name: "SRE Blameless Postmortem"
+    description: "Structured template and evidence checklist for writing blameless incident root-cause analyses and action items."
+    tags: ["sre", "incident", "postmortem"]
+    body_markdown: |
+      ---
+      name: SRE Blameless Postmortem
+      slug: sre-postmortem
+      description: Structured template and evidence checklist for writing blameless incident root-cause analyses and action items.
+      ---
+      # SRE Blameless Postmortem Workflow
+
+      1. **Gather Evidence First**: Search enterprise docs for related past incidents (`search_enterprise_knowledge`) and inspect uploaded room logs (`search_room_artifacts` / `read_artifact`).
+      2. **Build Verified Timeline**: Include UTC timestamps, trigger event, detection lag, mitigation steps, and full recovery time — citing exact log line ranges or ticket IDs.
+      3. **Separate Root Cause vs. Contributing Factors**: Focus on systemic gaps (timeouts, retries, alerting thresholds, deploy guards), never individual blame.
+      4. **Output Artifact**: Save the complete report using `write_artifact("postmortem.md", ...)` with sections:
+         - Executive Summary & Customer Impact
+         - Timeline (UTC)
+         - Root Cause & Contributing Factors
+         - What Went Well / What Got Lucky
+         - Prioritized Action Items (Owner, Priority, Target Date)
+
+  - slug: "data-analysis-python"
+    name: "Python CSV & Chart Analysis"
+    description: "Best practices for analyzing CSV/XLSX/log artifacts in isolated Pyodide Python and saving publication-grade charts."
+    tags: ["python", "csv", "charts", "data"]
+    body_markdown: |
+      ---
+      name: Python CSV & Chart Analysis
+      slug: data-analysis-python
+      description: Best practices for analyzing CSV/XLSX/log artifacts in isolated Pyodide Python and saving publication-grade charts.
+      ---
+      # Isolated Python Analysis Guidelines
+
+      - Read room files from `/workspace/inputs/<filename>`.
+      - Always verify column names, row counts, null counts, and units before aggregating.
+      - Use `matplotlib` (`Agg` backend is pre-configured) with `figsize=(10, 5)`, `dpi=150`, clear axis labels, title, and `plt.tight_layout()`.
+      - Save outputs to `/workspace/outputs/` (e.g., `/workspace/outputs/latency_p99.png`, `/workspace/outputs/summary.csv`, `/workspace/outputs/report.html`) so Workbench automatically promotes them into versioned Room Artifacts.
+      - Print concise summary tables to `stdout` so findings are directly citable in chat.
+
+  - slug: "architecture-review"
+    name: "Engineering Design Review"
+    description: "Checklist covering security boundaries, reliability, scaling limits, observability, and rollout safety for internal RFCs."
+    tags: ["architecture", "rfc", "security"]
+    body_markdown: |
+      ---
+      name: Engineering Design Review
+      slug: architecture-review
+      description: Checklist covering security boundaries, reliability, scaling limits, observability, and rollout safety for internal RFCs.
+      ---
+      # Architecture Review Checklist
+
+      Evaluate every proposal across:
+      1. **Trust & Security Boundaries**: AuthN/AuthZ, SSRF/XSS surfaces, secret lifecycle, data retention & PII.
+      2. **Failure Modes & Blast Radius**: Timeouts, retries, circuit breakers, partial degradation, and data corruption paths.
+      3. **Operational Footprint**: Deployment complexity, resource bounds, upgrades/rollbacks, and observability (SLIs/metrics/alerts).
+      4. **Deliverable**: Categorize findings as **Blocker**, **Major**, or **Suggestion**, citing exact section/page numbers from the artifact.
+
+mcp_servers:
+  - id: "corp-jira-readonly"
+    name: "Internal Jira (Read-Only)"
+    description: "Search and inspect internal Jira epics, incidents, and sprint issues."
+    url: "${WORKBENCH_MCP_JIRA_URL:-https://jira-mcp.corp.internal/mcp}"
+    auth_mode: "user_bearer"  # none | user_bearer
+    trust_readonly_hint: true
+    auto_approve_tools:
+      - "search_issues"
+      - "get_issue"
+  - id: "corp-docs-mcp"
+    name: "Internal Runbooks MCP"
+    description: "Fetch operational runbooks and service catalog metadata."
+    url: "${WORKBENCH_MCP_DOCS_URL:-https://docs-mcp.corp.internal/mcp}"
+    auth_mode: "none"
+    trust_readonly_hint: true
+    auto_approve_tools:
+      - "list_services"
+      - "get_runbook"
