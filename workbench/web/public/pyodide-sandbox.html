@@ -1,0 +1,377 @@
+<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: https://*/assets/pyodide/ http://localhost:*/assets/pyodide/ http://127.0.0.1:*/assets/pyodide/; worker-src blob:; connect-src https://*/assets/pyodide/ http://localhost:*/assets/pyodide/ http://127.0.0.1:*/assets/pyodide/; img-src 'none'; style-src 'none'; font-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';">
+<title>AI Workbench Isolated Pyodide Sandbox</title>
+<script>
+(function () {
+  "use strict";
+
+  var MAX_INPUT_TOTAL_BYTES = 50 * 1024 * 1024;
+  var MAX_OUTPUT_FILES = 20;
+  var MAX_OUTPUT_FILE_BYTES = 25 * 1024 * 1024;
+
+  var sessionToken = null;
+  var worker = null;
+  var workerUrl = null;
+  var initialized = false;
+
+  function postToParent(payload, transferables) {
+    if (window.parent && window.parent !== window) {
+      if (transferables && transferables.length > 0) {
+        window.parent.postMessage(payload, "*", transferables);
+      } else {
+        window.parent.postMessage(payload, "*");
+      }
+    }
+  }
+
+  function isValidPyodideBaseUrl(url) {
+    if (typeof url !== "string" || !url) return false;
+    try {
+      var parsed = new URL(url);
+      return (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function buildWorkerSource() {
+    return [
+      '"use strict";',
+      'var MAX_OUTPUT_FILES = ' + MAX_OUTPUT_FILES + ';',
+      'var MAX_OUTPUT_FILE_BYTES = ' + MAX_OUTPUT_FILE_BYTES + ';',
+      'var pyodide = null;',
+      'var activeExecId = null;',
+      'var sessionNamespace = null;',
+      'var loadedPackages = [];',
+      '',
+      'var MIME_MAP = {',
+      '  ".png": "image/png",',
+      '  ".jpg": "image/jpeg",',
+      '  ".jpeg": "image/jpeg",',
+      '  ".webp": "image/webp",',
+      '  ".gif": "image/gif",',
+      '  ".svg": "image/svg+xml",',
+      '  ".html": "text/html",',
+      '  ".htm": "text/html",',
+      '  ".csv": "text/csv",',
+      '  ".json": "application/json",',
+      '  ".md": "text/markdown",',
+      '  ".markdown": "text/markdown",',
+      '  ".txt": "text/plain",',
+      '  ".log": "text/plain",',
+      '  ".pdf": "application/pdf",',
+      '  ".py": "text/x-python",',
+      '  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"',
+      '};',
+      '',
+      'function inferMime(name) {',
+      '  var lower = String(name || "").toLowerCase();',
+      '  var dot = lower.lastIndexOf(".");',
+      '  if (dot >= 0 && MIME_MAP[lower.slice(dot)]) return MIME_MAP[lower.slice(dot)];',
+      '  return "application/octet-stream";',
+      '}',
+      '',
+      'function sanitizeFileName(rawName) {',
+      '  var cleaned = String(rawName || "file").replace(/\\\\/g, "/").replace(/^\\/+/, "");',
+      '  var parts = cleaned.split("/").filter(function (p) { return p && p !== "." && p !== ".."; });',
+      '  return parts.length > 0 ? parts.join("_") : "file";',
+      '}',
+      '',
+      'function clearDirectory(FS, dirPath) {',
+      '  try {',
+      '    var entries = FS.readdir(dirPath);',
+      '    for (var i = 0; i < entries.length; i++) {',
+      '      var name = entries[i];',
+      '      if (name === "." || name === "..") continue;',
+      '      var full = dirPath + "/" + name;',
+      '      var stat = FS.stat(full);',
+      '      if (FS.isDir(stat.mode)) {',
+      '        clearDirectory(FS, full);',
+      '        FS.rmdir(full);',
+      '      } else {',
+      '        FS.unlink(full);',
+      '      }',
+      '    }',
+      '  } catch (_err) {}',
+      '}',
+      '',
+      'function collectOutputs(FS, baseDir, relPrefix, out, warnings) {',
+      '  var entries = [];',
+      '  try {',
+      '    entries = FS.readdir(baseDir);',
+      '  } catch (_err) {',
+      '    return;',
+      '  }',
+      '  for (var i = 0; i < entries.length; i++) {',
+      '    var name = entries[i];',
+      '    if (name === "." || name === "..") continue;',
+      '    var full = baseDir + "/" + name;',
+      '    var rel = relPrefix ? (relPrefix + "/" + name) : name;',
+      '    var stat = FS.stat(full);',
+      '    if (FS.isDir(stat.mode)) {',
+      '      collectOutputs(FS, full, rel, out, warnings);',
+      '      continue;',
+      '    }',
+      '    if (out.length >= MAX_OUTPUT_FILES) {',
+      '      warnings.push("Output file limit (" + MAX_OUTPUT_FILES + ") reached; skipped " + rel);',
+      '      continue;',
+      '    }',
+      '    if (stat.size > MAX_OUTPUT_FILE_BYTES) {',
+      '      warnings.push("Output file " + rel + " exceeds 25 MB limit (" + stat.size + " bytes); skipped.");',
+      '      continue;',
+      '    }',
+      '    var bytes = FS.readFile(full);',
+      '    var copy = new Uint8Array(bytes.byteLength);',
+      '    copy.set(bytes);',
+      '    out.push({ name: rel, mimeType: inferMime(rel), data: copy.buffer });',
+      '  }',
+      '}',
+      '',
+      'async function initPyodideRuntime(pyodideBaseUrl, packages) {',
+      '  var normalizedBase = pyodideBaseUrl.endsWith("/") ? pyodideBaseUrl : (pyodideBaseUrl + "/");',
+      '  importScripts(normalizedBase + "pyodide.js");',
+      '  pyodide = await loadPyodide({',
+      '    indexURL: normalizedBase,',
+      '    stdout: function (line) {',
+      '      if (activeExecId) {',
+      '        self.postMessage({ type: "output", execId: activeExecId, stream: "stdout", text: line + "\\n" });',
+      '      }',
+      '    },',
+      '    stderr: function (line) {',
+      '      if (activeExecId) {',
+      '        self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: line + "\\n" });',
+      '      }',
+      '    }',
+      '  });',
+      '',
+      '  pyodide.FS.mkdirTree("/workspace/inputs");',
+      '  pyodide.FS.mkdirTree("/workspace/outputs");',
+      '',
+      '  var bootstrapPython = [',
+      '    "import os, sys, types",',
+      '    "os.environ[\'MPLBACKEND\'] = \'Agg\'",',
+      '    "os.makedirs(\'/workspace/inputs\', exist_ok=True)",',
+      '    "os.makedirs(\'/workspace/outputs\', exist_ok=True)",',
+      '    "_blocked_micropip = types.ModuleType(\'micropip\')",',
+      '    "def _blocked_install(*args, **kwargs):",',
+      '    "    raise RuntimeError(\'micropip network package downloads are disabled in the isolated sandbox.\')",',
+      '    "_blocked_micropip.install = _blocked_install",',
+      '    "_blocked_micropip.uninstall = _blocked_install",',
+      '    "_blocked_micropip.list = lambda: {}",',
+      '    "sys.modules[\'micropip\'] = _blocked_micropip",',
+      '    "try:",',
+      '    "    import pyodide.http as _phttp",',
+      '    "    def _blocked_http(*args, **kwargs):",',
+      '    "        raise RuntimeError(\'Outbound network access is disabled in the isolated sandbox.\')",',
+      '    "    _phttp.open_url = _blocked_http",',
+      '    "    _phttp.pyfetch = _blocked_http",',
+      '    "except Exception:",',
+      '    "    pass"',
+      '  ].join("\\n");',
+      '  await pyodide.runPythonAsync(bootstrapPython);',
+      '',
+      '  var pkgList = Array.isArray(packages) ? packages : ["numpy", "pandas", "matplotlib", "pillow", "pypdf", "openpyxl"];',
+      '  for (var i = 0; i < pkgList.length; i++) {',
+      '    var pkg = pkgList[i];',
+      '    try {',
+      '      await pyodide.loadPackage(pkg);',
+      '      loadedPackages.push(pkg);',
+      '    } catch (_pkgErr) {',
+      '      // Optional package not present in local bundle; continue gracefully.',
+      '    }',
+      '  }',
+      '',
+      '  sessionNamespace = pyodide.globals.get("dict")();',
+      '  self.postMessage({ type: "ready", loadedPackages: loadedPackages });',
+      '}',
+      '',
+      'self.onmessage = async function (event) {',
+      '  var msg = event.data;',
+      '  if (!msg || typeof msg !== "object") return;',
+      '',
+      '  if (msg.type === "init") {',
+      '    try {',
+      '      await initPyodideRuntime(msg.pyodideBaseUrl, msg.prebundledPackages);',
+      '    } catch (err) {',
+      '      self.postMessage({ type: "init-error", error: String(err && err.message ? err.message : err) });',
+      '    }',
+      '    return;',
+      '  }',
+      '',
+      '  if (msg.type === "reset") {',
+      '    if (pyodide) {',
+      '      if (sessionNamespace && typeof sessionNamespace.destroy === "function") {',
+      '        sessionNamespace.destroy();',
+      '      }',
+      '      sessionNamespace = pyodide.globals.get("dict")();',
+      '      clearDirectory(pyodide.FS, "/workspace/inputs");',
+      '      clearDirectory(pyodide.FS, "/workspace/outputs");',
+      '    }',
+      '    self.postMessage({ type: "reset-done", resetId: msg.resetId });',
+      '    return;',
+      '  }',
+      '',
+      '  if (msg.type === "exec") {',
+      '    activeExecId = msg.execId;',
+      '    var exitCode = 0;',
+      '    var warnings = [];',
+      '    var outputFiles = [];',
+      '    try {',
+      '      if (!pyodide) {',
+      '        throw new Error("Pyodide runtime is not initialized.");',
+      '      }',
+      '      if (msg.resetNamespace) {',
+      '        if (sessionNamespace && typeof sessionNamespace.destroy === "function") {',
+      '          sessionNamespace.destroy();',
+      '        }',
+      '        sessionNamespace = pyodide.globals.get("dict")();',
+      '      }',
+      '      pyodide.FS.mkdirTree("/workspace/inputs");',
+      '      pyodide.FS.mkdirTree("/workspace/outputs");',
+      '      clearDirectory(pyodide.FS, "/workspace/inputs");',
+      '      clearDirectory(pyodide.FS, "/workspace/outputs");',
+      '',
+      '      var inputs = Array.isArray(msg.inputFiles) ? msg.inputFiles : [];',
+      '      for (var i = 0; i < inputs.length; i++) {',
+      '        var item = inputs[i];',
+      '        var safeName = sanitizeFileName(item.name);',
+      '        var dataView = new Uint8Array(item.data);',
+      '        pyodide.FS.writeFile("/workspace/inputs/" + safeName, dataView);',
+      '      }',
+      '',
+      '      await pyodide.runPythonAsync(String(msg.code || ""), { globals: sessionNamespace });',
+      '    } catch (err) {',
+      '      exitCode = 1;',
+      '      var errText = String(err && err.message ? err.message : err);',
+      '      self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: errText + "\\n" });',
+      '    }',
+      '',
+      '    if (pyodide) {',
+      '      collectOutputs(pyodide.FS, "/workspace/outputs", "", outputFiles, warnings);',
+      '    }',
+      '    for (var w = 0; w < warnings.length; w++) {',
+      '      self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: warnings[w] + "\\n" });',
+      '    }',
+      '',
+      '    var transferables = outputFiles.map(function (f) { return f.data; });',
+      '    self.postMessage({',
+      '      type: "result",',
+      '      execId: activeExecId,',
+      '      exitCode: exitCode,',
+      '      outputFiles: outputFiles',
+      '    }, transferables);',
+      '    activeExecId = null;',
+      '  }',
+      '};'
+    ].join("\n");
+  }
+
+  function startWorker(pyodideBaseUrl, prebundledPackages) {
+    var blob = new Blob([buildWorkerSource()], { type: "text/javascript" });
+    workerUrl = URL.createObjectURL(blob);
+    worker = new Worker(workerUrl);
+
+    worker.onmessage = function (ev) {
+      var data = ev.data;
+      if (!data || typeof data !== "object") return;
+      data.sessionToken = sessionToken;
+      if (data.type === "result" && Array.isArray(data.outputFiles)) {
+        var transferables = data.outputFiles.map(function (f) { return f.data; }).filter(Boolean);
+        postToParent(data, transferables);
+      } else {
+        postToParent(data);
+      }
+    };
+
+    worker.onerror = function (err) {
+      postToParent({
+        type: "init-error",
+        sessionToken: sessionToken,
+        error: String(err && err.message ? err.message : "Pyodide worker failed")
+      });
+    };
+
+    worker.postMessage({
+      type: "init",
+      pyodideBaseUrl: pyodideBaseUrl,
+      prebundledPackages: prebundledPackages
+    });
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "init") {
+      if (initialized) {
+        return;
+      }
+      if (typeof msg.sessionToken !== "string" || !msg.sessionToken) return;
+      if (!isValidPyodideBaseUrl(msg.pyodideBaseUrl)) {
+        postToParent({
+          type: "init-error",
+          sessionToken: msg.sessionToken,
+          error: "Invalid pyodideBaseUrl provided to sandbox."
+        });
+        return;
+      }
+      sessionToken = msg.sessionToken;
+      initialized = true;
+      startWorker(msg.pyodideBaseUrl, msg.prebundledPackages);
+      return;
+    }
+
+    if (!initialized || msg.sessionToken !== sessionToken || !worker) {
+      return;
+    }
+
+    if (msg.type === "reset") {
+      worker.postMessage({ type: "reset", resetId: msg.resetId });
+      return;
+    }
+
+    if (msg.type === "exec") {
+      var inputs = Array.isArray(msg.inputFiles) ? msg.inputFiles : [];
+      var totalBytes = 0;
+      var transferables = [];
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i] && inputs[i].data instanceof ArrayBuffer) {
+          totalBytes += inputs[i].data.byteLength;
+          transferables.push(inputs[i].data);
+        }
+      }
+      if (totalBytes > MAX_INPUT_TOTAL_BYTES) {
+        postToParent({
+          type: "result",
+          sessionToken: sessionToken,
+          execId: msg.execId,
+          exitCode: 1,
+          stderr: "Input files exceed 50 MB limit.\n",
+          outputFiles: []
+        });
+        return;
+      }
+      worker.postMessage({
+        type: "exec",
+        execId: msg.execId,
+        code: msg.code,
+        resetNamespace: Boolean(msg.resetNamespace),
+        inputFiles: inputs
+      }, transferables);
+    }
+  });
+
+  window.addEventListener("unload", function () {
+    if (worker) {
+      worker.terminate();
+      worker = null;
+    }
+    if (workerUrl) {
+      URL.revokeObjectURL(workerUrl);
+      workerUrl = null;
+    }
+  });
+
+  postToParent({ type: "sandbox-loaded" });
+})();
+</script>
