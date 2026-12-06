@@ -602,3 +602,82 @@ export interface ExecutionProvider {
   ): Promise<ExecResult>;
   resetSession(chatId: string): Promise<void>;
 }
+
+// ---------------------------------------------------------------------------
+// Shared Error Classes & Client/Search Interfaces (Decoupled Module Seam)
+// ---------------------------------------------------------------------------
+
+export class TokenExpiredError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(detail = "Your personal LLM API token was rejected (401/403). Update your token and retry.", status = 401) {
+    super(detail);
+    this.name = "TokenExpiredError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export class GatewayHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly detail: string;
+
+  constructor(status: number, detail: string, code?: string) {
+    super(detail);
+    this.name = "GatewayHttpError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+export type McpTarget =
+  | { kind: "catalog"; serverId: string }
+  | { kind: "custom"; url: string; serverId: string };
+
+export interface GatewayClientInterface {
+  getCatalog(signal?: AbortSignal): Promise<GatewayCatalogResponse>;
+  getSearchCapabilities(signal?: AbortSignal): Promise<SearchCapabilitiesResponse>;
+  searchQuery(req: SearchQueryRequest, signal?: AbortSignal): Promise<SearchQueryResponse>;
+  getDocumentContext(
+    externalDocId: string,
+    opts?: { chunkIndex?: number; window?: number; signal?: AbortSignal }
+  ): Promise<DocumentContextResponse>;
+  streamSearchAnswer(
+    req: SearchAnswerRequest,
+    handlers: {
+      onDelta?: (text: string) => void;
+      onCitations?: (citations: SearchAnswerCitation[]) => void;
+      onDone?: (resp: SearchAnswerResponse) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<SearchAnswerResponse>;
+  submitSearchFeedback(req: SearchFeedbackRequest, signal?: AbortSignal): Promise<void>;
+  listLlmModels(overrideToken?: string, signal?: AbortSignal): Promise<Array<{ id: string; owned_by?: string }>>;
+  streamChatCompletion(
+    body: Record<string, unknown>,
+    onEvent: (chunk: Record<string, unknown>) => void,
+    signal?: AbortSignal
+  ): Promise<void>;
+  mcpRequest(
+    target: McpTarget,
+    init: {
+      method: "POST" | "GET" | "DELETE";
+      body?: string;
+      sessionId?: string;
+      protocolVersion?: string;
+      accept?: string;
+      signal?: AbortSignal;
+    }
+  ): Promise<Response>;
+}
+
+export interface RoomSearchManagerInterface {
+  indexArtifact(roomId: string, artifact: Artifact, textOrPages: string | string[]): Promise<void>;
+  removeArtifact(roomId: string, artifactId: string): Promise<void>;
+  rebuildRoomIndex(roomId: string): Promise<void>;
+  searchRoom(roomId: string, query: string, limit?: number): Promise<LocalSearchHit[]>;
+  tokenizeCodeAndLog(text: string): string[];
+}
