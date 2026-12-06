@@ -1,0 +1,152 @@
+# =============================================================================
+# AI Workbench (Local-First Fast-GTM Edition) — Production Overlay (5,000 Users)
+# =============================================================================
+# Usage:
+#   helm upgrade --install ai-workbench ./workbench/deploy/helm/ai-workbench \
+#     -n ai-workbench --create-namespace \
+#     -f ./workbench/deploy/helm/ai-workbench/values.yaml \
+#     -f ./workbench/deploy/helm/ai-workbench/values-production.yaml
+#
+# Prerequisites:
+#   1. Create corporate CA ConfigMap (`corp-root-ca`, key `ca.crt`) in namespace.
+#   2. Create corporate HTTPS TLS Secret (`workbench-tls`) in namespace.
+#   3. Replace placeholder CIDRs below with your VPN Search, LLM, and MCP CIDRs.
+# =============================================================================
+
+image:
+  repository: registry.corp.internal/ai-platform/ai-workbench
+  pullPolicy: IfNotPresent
+  tag: "0.1.0"
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+  scaleDownStabilizationWindowSeconds: 300
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+terminationGracePeriodSeconds: 60
+preStopSleepSeconds: 5
+
+resources:
+  requests:
+    memory: "256Mi"
+    cpu: "250m"
+  limits:
+    memory: "512Mi"
+    cpu: "1000m"
+
+# Mount corporate internal root CA at /etc/workbench/certs/ca.crt and wire
+# WORKBENCH_CA_BUNDLE_PATH + SSL_CERT_FILE into outbound httpx clients.
+tls:
+  caBundleConfigMap: "corp-root-ca"
+  caBundleKey: "ca.crt"
+
+# Spread stateless gateway replicas across nodes/availability zones
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: ai-workbench
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+  hosts:
+    - host: workbench.corp.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: workbench-tls
+      hosts:
+        - workbench.corp.internal
+
+networkPolicy:
+  enabled: true
+  ingress:
+    ingressController:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+      podSelector: {}
+    monitoring:
+      enabled: true
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector: {}
+  egress:
+    dns:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    search:
+      enabled: true
+      cidrs:
+        - "10.42.10.25/32"
+      ports:
+        - 8000
+    llm:
+      cidrs:
+        - "10.42.20.0/24"
+      ports:
+        - 443
+    mcp:
+      enabled: true
+      cidrs:
+        - "10.42.30.0/24"
+      ports:
+        - 443
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    labels:
+      release: kube-prometheus-stack
+
+gateway:
+  server:
+    log_level: "INFO"
+    json_logs: true
+  llm:
+    base_url: "https://llm.corp.internal"
+    connect_timeout_seconds: 10
+    read_timeout_seconds: 240
+  search:
+    provider: "tracehound"
+    display_name: "Enterprise Search"
+    base_url: "http://10.42.10.25:8000"
+    auth:
+      mode: "none"
+  mcp:
+    allow_custom_urls: false
+    require_https: true
+    allowed_domains:
+      - "*.corp.internal"
+    allowed_ports:
+      - 443
+  security:
+    trust_x_forwarded_for: true
+    rate_limit_rpm_per_ip: 180
+    rate_limit_rpm_per_client: 120
+    max_concurrent_sse_per_ip: 16

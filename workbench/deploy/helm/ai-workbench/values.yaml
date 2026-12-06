@@ -1,0 +1,380 @@
+# =============================================================================
+# AI Workbench (Local-First Fast-GTM Edition) — Default Helm Chart Values
+# =============================================================================
+# Stateless single-Deployment architecture: ZERO database, ZERO object store,
+# ZERO vector DB, ZERO worker pods, ZERO dependency on Tracehound's Helm chart.
+# =============================================================================
+
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 2
+
+image:
+  repository: registry.corp.internal/ai-platform/ai-workbench
+  pullPolicy: IfNotPresent
+  tag: ""  # Defaults to Chart.appVersion
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+terminationGracePeriodSeconds: 60
+preStopSleepSeconds: 5
+
+resources:
+  requests:
+    memory: "256Mi"
+    cpu: "250m"
+  limits:
+    memory: "512Mi"
+    cpu: "1000m"
+
+livenessProbe:
+  path: /health/live
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  path: /health/ready
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+  annotations: {}
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationWindowSeconds: 300
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Optional corporate root CA ConfigMap mounted read-only at
+# `/etc/workbench/certs/ca.crt` and wired via `WORKBENCH_CA_BUNDLE_PATH` and
+# `SSL_CERT_FILE` for outbound HTTPS LLM / MCP calls.
+tls:
+  caBundleConfigMap: ""
+  caBundleKey: "ca.crt"
+
+# Extra container environment variables (e.g., secretKeyRef for static search API
+# key if migrating off VPN-only search.auth.mode=none).
+extraEnv: []
+extraEnvFrom: []
+
+# Optional scheduling constraints (enabled in values-production.yaml)
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# HTTPS Ingress is REQUIRED for non-localhost corporate users so browsers treat
+# Workbench as a Secure Context (enabling OPFS, crypto.subtle, Clipboard,
+# Web Locks, and navigator.storage.persist()).
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+  hosts:
+    - host: workbench.corp.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: workbench-tls
+      hosts:
+        - workbench.corp.internal
+
+# Strict default-deny egress restricted ONLY to:
+#   1. CoreDNS (UDP/TCP 53)
+#   2. Configured external Search backend IP/CIDR + port (optional)
+#   3. On-prem LLM cluster CIDR + port
+#   4. Allowlisted internal MCP CIDRs + port 443
+networkPolicy:
+  enabled: true
+  ingress:
+    ingressController:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+      podSelector: {}
+    monitoring:
+      enabled: false
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector: {}
+  egress:
+    dns:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    search:
+      enabled: true
+      cidrs:
+        - "10.0.10.25/32"
+      ports:
+        - 8000
+    llm:
+      cidrs:
+        - "10.20.0.0/24"
+      ports:
+        - 443
+    mcp:
+      enabled: true
+      cidrs:
+        - "10.30.0.0/24"
+      ports:
+        - 443
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+# -----------------------------------------------------------------------------
+# Mounted `/app/config/gateway.yaml` (rendered via templates/configmap.yaml)
+# -----------------------------------------------------------------------------
+gateway:
+  server:
+    host: "0.0.0.0"
+    port: 8080
+    static_dir: "/app/web/dist"
+    catalog_path: "/app/config/catalog.yaml"
+    log_level: "INFO"
+    json_logs: true
+  llm:
+    base_url: "https://llm.corp.internal"
+    connect_timeout_seconds: 10
+    read_timeout_seconds: 240
+    max_body_bytes: 20971520
+    max_connections: 200
+    max_keepalive_connections: 50
+  search:
+    provider: "tracehound"  # tracehound | none
+    display_name: "Enterprise Search"
+    base_url: "http://10.0.10.25:8000"
+    timeout_seconds: 15
+    answer_timeout_seconds: 120
+    max_body_bytes: 262144
+    auth:
+      mode: "none"  # none | static_api_key | user_bearer_passthrough
+      api_key: ""
+  mcp:
+    allow_custom_urls: false
+    require_https: true
+    allowed_domains:
+      - "*.corp.internal"
+    allowed_ports:
+      - 443
+    allowed_private_cidrs:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+    blocked_cidrs:
+      - "10.96.0.0/12"
+    timeout_seconds: 30
+    max_request_bytes: 2097152
+    max_response_bytes: 2097152
+    max_concurrent_sse_per_client: 4
+  security:
+    allowed_origins: []
+    trust_x_forwarded_for: true
+    trusted_proxies:
+      - "127.0.0.1/32"
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+    rate_limit_rpm_per_ip: 180
+    rate_limit_rpm_per_client: 120
+    max_concurrent_sse_per_ip: 16
+    ca_bundle_path: "${WORKBENCH_CA_BUNDLE_PATH:-}"
+    pyodide_asset_prefix: "/assets/pyodide/"
+
+# -----------------------------------------------------------------------------
+# Mounted `/app/config/catalog.yaml` (rendered via templates/configmap.yaml)
+# -----------------------------------------------------------------------------
+catalog:
+  app:
+    name: "AI Workbench"
+    token_portal_url: "https://llm-portal.corp.internal/tokens"
+    token_portal_label: "Get your personal API token"
+    pyodide_base_url: "/assets/pyodide/"
+    default_token_ttl_days: 7
+  models:
+    default_capabilities:
+      context_window: 32768
+      default_max_tokens: 4096
+      supports_vision: false
+      supports_tools: false
+      supports_reasoning: false
+    overrides:
+      - id: "Qwen/Qwen2.5-72B-Instruct"
+        display_name: "Qwen 2.5 72B Instruct"
+        context_window: 65536
+        default_max_tokens: 4096
+        supports_vision: false
+        supports_tools: true
+        supports_reasoning: false
+        recommended: true
+      - id: "Qwen/Qwen2.5-VL-72B-Instruct"
+        display_name: "Qwen 2.5 VL 72B (Vision)"
+        context_window: 32768
+        default_max_tokens: 4096
+        supports_vision: true
+        supports_tools: true
+        supports_reasoning: false
+        recommended: false
+      - id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"
+        display_name: "DeepSeek R1 Distill 32B (Reasoning)"
+        context_window: 65536
+        default_max_tokens: 8192
+        supports_vision: false
+        supports_tools: false
+        supports_reasoning: true
+        recommended: false
+  room_templates:
+    - id: "incident-rca"
+      name: "Incident RCA"
+      description: "Investigate outages, correlate error logs, build an incident timeline, and draft a blameless postmortem."
+      icon: "alert"
+      default_search_scope:
+        - "jira"
+        - "confluence"
+        - "github"
+        - "logs"
+      enabled_skill_slugs:
+        - "sre-postmortem"
+      system_instructions: |
+        You are an SRE incident analyst working inside an Incident RCA room.
+        Always ground root-cause claims in retrieved enterprise docs and uploaded room logs.
+        Cite exact filenames + line ranges, PDF pages, and canonical document URLs.
+    - id: "log-csv-analysis"
+      name: "Log & CSV Analysis"
+      description: "Parse large logs, CSV/XLSX metrics, detect anomalies, and generate visual charts with isolated Python."
+      icon: "chart"
+      default_search_scope: []
+      enabled_skill_slugs:
+        - "data-analysis-python"
+      system_instructions: |
+        You are a data and systems engineer analyzing logs, CSVs, and spreadsheets attached to this room.
+        Use run_python to compute exact metrics and write generated charts to /workspace/outputs/.
+    - id: "design-doc-review"
+      name: "PR / Design Doc Review"
+      description: "Review RFCs, architecture docs, and pull requests against internal engineering standards."
+      icon: "file"
+      default_search_scope:
+        - "confluence"
+        - "github"
+      enabled_skill_slugs:
+        - "architecture-review"
+      system_instructions: |
+        You are a principal engineer reviewing design documents, PDFs, and code artifacts in this room.
+        Cross-check proposals against internal engineering standards via enterprise search with citations.
+    - id: "weekly-digest"
+      name: "Weekly Digest"
+      description: "Synthesize team tickets, design docs, and notes into a crisp executive or Slack-ready weekly update."
+      icon: "sparkles"
+      default_search_scope:
+        - "jira"
+        - "confluence"
+        - "slack"
+      enabled_skill_slugs: []
+      system_instructions: |
+        You synthesize project updates from enterprise search results and room artifacts into concise weekly digests with canonical links.
+  skills:
+    - slug: "sre-postmortem"
+      name: "SRE Blameless Postmortem"
+      description: "Structured template and evidence checklist for writing blameless incident root-cause analyses."
+      tags:
+        - "sre"
+        - "incident"
+      body_markdown: |
+        ---
+        name: SRE Blameless Postmortem
+        slug: sre-postmortem
+        description: Structured template and evidence checklist for writing blameless incident root-cause analyses.
+        ---
+        # SRE Blameless Postmortem Workflow
+        1. Gather evidence from enterprise docs and uploaded room logs first.
+        2. Build a verified UTC timeline with exact log line ranges or ticket IDs.
+        3. Separate root cause from contributing factors and save the report with `write_artifact("postmortem.md", ...)`.
+    - slug: "data-analysis-python"
+      name: "Python CSV & Chart Analysis"
+      description: "Best practices for analyzing CSV/XLSX/log artifacts in isolated Pyodide Python."
+      tags:
+        - "python"
+        - "csv"
+        - "charts"
+      body_markdown: |
+        ---
+        name: Python CSV & Chart Analysis
+        slug: data-analysis-python
+        description: Best practices for analyzing CSV/XLSX/log artifacts in isolated Pyodide Python.
+        ---
+        # Isolated Python Analysis Guidelines
+        - Read inputs from `/workspace/inputs/<filename>`.
+        - Save charts and reports to `/workspace/outputs/` for automatic Room Artifact promotion.
+    - slug: "architecture-review"
+      name: "Engineering Design Review"
+      description: "Checklist covering security boundaries, reliability, scaling limits, and observability for internal RFCs."
+      tags:
+        - "architecture"
+        - "rfc"
+        - "security"
+      body_markdown: |
+        ---
+        name: Engineering Design Review
+        slug: architecture-review
+        description: Checklist covering security boundaries, reliability, scaling limits, and observability for internal RFCs.
+        ---
+        # Architecture Review Checklist
+        Evaluate Trust & Security Boundaries, Failure Modes & Blast Radius, Operational Footprint, and classify findings as Blocker, Major, or Suggestion.
+  mcp_servers:
+    - id: "corp-jira-readonly"
+      name: "Internal Jira (Read-Only)"
+      description: "Search and inspect internal Jira epics, incidents, and sprint issues."
+      url: "https://jira-mcp.corp.internal/mcp"
+      auth_mode: "user_bearer"
+      trust_readonly_hint: true
+      auto_approve_tools:
+        - "search_issues"
+        - "get_issue"
+    - id: "corp-docs-mcp"
+      name: "Internal Runbooks MCP"
+      description: "Fetch operational runbooks and service catalog metadata."
+      url: "https://docs-mcp.corp.internal/mcp"
+      auth_mode: "none"
+      trust_readonly_hint: true
+      auto_approve_tools:
+        - "list_services"
+        - "get_runbook"

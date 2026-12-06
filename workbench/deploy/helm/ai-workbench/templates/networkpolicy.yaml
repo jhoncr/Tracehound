@@ -1,0 +1,90 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ai-workbench.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-workbench.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ai-workbench.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingress.ingressController.namespaceSelector | nindent 12 }}
+          {{- if .Values.networkPolicy.ingress.ingressController.podSelector }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.ingress.ingressController.podSelector | nindent 12 }}
+          {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.targetPort | default 8080 }}
+    {{- if .Values.networkPolicy.ingress.monitoring.enabled }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingress.monitoring.namespaceSelector | nindent 12 }}
+          {{- if .Values.networkPolicy.ingress.monitoring.podSelector }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.ingress.monitoring.podSelector | nindent 12 }}
+          {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.targetPort | default 8080 }}
+    {{- end }}
+  egress:
+    # 1. CoreDNS resolution only (UDP & TCP port 53)
+    - to:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.egress.dns.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.egress.dns.podSelector | nindent 12 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if and .Values.networkPolicy.egress.search.enabled .Values.networkPolicy.egress.search.cidrs }}
+    # 2. Configured external Enterprise Search backend IP/CIDR + port
+    - to:
+        {{- range .Values.networkPolicy.egress.search.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.egress.search.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if .Values.networkPolicy.egress.llm.cidrs }}
+    # 3. On-prem OpenAI-compatible LLM cluster CIDR + port
+    - to:
+        {{- range .Values.networkPolicy.egress.llm.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.egress.llm.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if and .Values.networkPolicy.egress.mcp.enabled .Values.networkPolicy.egress.mcp.cidrs }}
+    # 4. Allowlisted internal MCP servers CIDR + port 443
+    - to:
+        {{- range .Values.networkPolicy.egress.mcp.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range (.Values.networkPolicy.egress.mcp.ports | default (list 443)) }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+{{- end }}

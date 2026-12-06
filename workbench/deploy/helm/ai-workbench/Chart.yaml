@@ -1,0 +1,17 @@
+apiVersion: v2
+name: ai-workbench
+description: >-
+  AI Workbench (Local-First Fast-GTM Edition) — Independent, stateless HTTPS
+  gateway & SPA chart with zero database, zero object storage, and zero
+  dependency on any enterprise search Helm chart.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - ai-workbench
+  - local-first
+  - gateway
+  - llm
+  - mcp
+maintainers:
+  - name: AI Platform Engineering

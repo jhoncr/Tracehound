@@ -1,0 +1,53 @@
+# =============================================================================
+# AI Workbench (Local-First Edition) — Caddy HTTPS Termination Proxy
+# =============================================================================
+# Why HTTPS is required for non-localhost access:
+#   Modern browsers restrict OPFS (`navigator.storage.getDirectory`),
+#   `crypto.subtle` (SHA-256 deduplication), `navigator.clipboard`,
+#   Web Locks (`navigator.locks`), and `navigator.storage.persist()` to
+#   Secure Contexts (`https://` or `http://localhost`).
+#
+# Note on Tracehound / Enterprise Search:
+#   Your enterprise search backend (e.g., Tracehound at `http://10.x.x.x:8000`)
+#   can remain plain HTTP on the corporate VPN. Caddy terminates HTTPS for
+#   browsers, and `workbench-gateway` proxies search requests server-side,
+#   avoiding Mixed Content and CORS restrictions cleanly.
+#
+# Remember to set `WORKBENCH_TRUST_XFF=true` when running behind Caddy so
+# per-IP rate limiting reads the client IP from `X-Forwarded-For`.
+# =============================================================================
+
+{$WORKBENCH_PUBLIC_HOST:workbench.corp.internal} {
+	# Default `internal` uses Caddy's local CA for quick single-VM pilots.
+	# For corporate PKI certificates, replace with:
+	#   tls /etc/caddy/certs/tls.crt /etc/caddy/certs/tls.key
+	tls {$CADDY_TLS_DIRECTIVE:internal}
+
+	# Enforce HSTS while leaving CSP, X-Frame-Options, and Cache-Control to workbench-gateway
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# Allow 20 MiB LLM payloads + framing overhead (matches gateway & K8s Ingress 25m cap)
+	request_body {
+		max_size 25MB
+	}
+
+	reverse_proxy workbench-gateway:8080 {
+		# Disable response buffering so SSE streams (/gw/llm/v1/chat/completions,
+		# /gw/search/answer, /gw/mcp/*) flush tokens immediately.
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 300s
+			read_timeout 300s
+		}
+	}
+}

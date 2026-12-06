@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ai-workbench.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-workbench.labels" . | nindent 4 }}
+data:
+  gateway.yaml: |
+    {{- toYaml .Values.gateway | nindent 4 }}
+  catalog.yaml: |
+    {{- toYaml .Values.catalog | nindent 4 }}
