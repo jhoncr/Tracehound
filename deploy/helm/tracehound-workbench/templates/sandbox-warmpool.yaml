@@ -1,0 +1,14 @@
+{{- if and .Values.sandbox.enabled (eq .Values.sandbox.backend "k8s_agent_sandbox") }}
+apiVersion: {{ .Values.sandbox.agentSandbox.extensionsApiVersion | default "extensions.agents.x-k8s.io/v1alpha1" }}
+kind: SandboxWarmPool
+metadata:
+  name: {{ .Values.sandbox.warmPoolName }}
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-runner
+spec:
+  replicas: {{ .Values.sandbox.warmPool.replicas | default 10 }}
+  sandboxTemplateRef:
+    name: {{ .Values.sandbox.templateName }}
+{{- end }}

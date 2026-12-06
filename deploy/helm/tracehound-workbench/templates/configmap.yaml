@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "workbench.fullname" . }}-env
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+data:
+  {{- range $k, $v := .Values.env }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}
+  {{- if and (or .Values.tls.caBundleConfigMap .Values.tls.caBundleSecret) .Values.tls.injectCaBundleEnv }}
+  {{- if not (hasKey .Values.env "WORKBENCH_CA_BUNDLE") }}
+  WORKBENCH_CA_BUNDLE: "/etc/workbench/certs/ca.crt"
+  {{- end }}
+  {{- end }}
+  {{- if and .Values.tls.clientCertSecret .Values.tls.injectClientCertEnv }}
+  {{- if not (hasKey .Values.env "WORKBENCH_LLM_CLIENT_CERT") }}
+  WORKBENCH_LLM_CLIENT_CERT: "/etc/workbench/certs/client/tls.crt"
+  {{- end }}
+  {{- if not (hasKey .Values.env "WORKBENCH_LLM_CLIENT_KEY") }}
+  WORKBENCH_LLM_CLIENT_KEY: "/etc/workbench/certs/client/tls.key"
+  {{- end }}
+  {{- end }}
+  {{- if .Values.sandbox.mtls.clientCertSecret }}
+  {{- if not (hasKey .Values.env "WORKBENCH_SANDBOX_CLIENT_CERT") }}
+  WORKBENCH_SANDBOX_CLIENT_CERT: "/etc/workbench/sandbox-certs/client/tls.crt"
+  {{- end }}
+  {{- if not (hasKey .Values.env "WORKBENCH_SANDBOX_CLIENT_KEY") }}
+  WORKBENCH_SANDBOX_CLIENT_KEY: "/etc/workbench/sandbox-certs/client/tls.key"
+  {{- end }}
+  {{- end }}
+  {{- if .Values.sandbox.mtls.serverCaConfigMap }}
+  {{- if not (hasKey .Values.env "WORKBENCH_SANDBOX_CA_BUNDLE") }}
+  WORKBENCH_SANDBOX_CA_BUNDLE: "/etc/workbench/sandbox-certs/ca.crt"
+  {{- end }}
+  {{- end }}
+{{- if include "workbench.hasConfigOverrides" . }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "workbench.fullname" . }}-config
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+data:
+  workbench.yaml: |-
+    {{- .Values.configFiles.workbenchYaml | nindent 4 }}
+{{- end }}

@@ -1,0 +1,49 @@
+{{- if .Values.ingress.enabled }}
+{{- $defaultAnnotations := dict
+  "nginx.ingress.kubernetes.io/proxy-read-timeout" "600"
+  "nginx.ingress.kubernetes.io/proxy-send-timeout" "600"
+  "nginx.ingress.kubernetes.io/proxy-buffering" "off"
+  "nginx.ingress.kubernetes.io/proxy-body-size" "12m"
+  "nginx.ingress.kubernetes.io/ssl-redirect" "true"
+}}
+{{- $annotations := merge (deepCopy (.Values.ingress.annotations | default dict)) $defaultAnnotations }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "workbench.fullname" . }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tls }}
+  tls:
+    {{- toYaml .Values.ingress.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "workbench.fullname" . }}-api
+                port:
+                  number: {{ .Values.api.port }}
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "workbench.fullname" . }}-api
+                port:
+                  number: {{ .Values.api.port }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "workbench.fullname" . }}-web
+                port:
+                  number: {{ .Values.web.port }}
+{{- end }}

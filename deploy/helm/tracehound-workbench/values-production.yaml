@@ -1,0 +1,365 @@
+# Enterprise Production Helm Values — Tracehound Workbench (5,000+ Employees)
+#
+# Architecture Highlights:
+#   - Okta Custom Authorization Server OIDC BFF (__Host-wb_session + CSRF, zero browser tokens)
+#   - Nutanix Objects S3 (HTTPS, path-style addressing, corporate CA, 24h pending/ lifecycle)
+#   - Split PostgreSQL 16 DSNs:
+#       * WORKBENCH_PG_API_DSN    -> PgBouncer transaction pool (:6432) for stateless API replicas
+#       * WORKBENCH_PG_WORKER_DSN -> Direct PostgreSQL (:5432) for session-level pg_try_advisory_lock
+#   - Kubernetes SIG Apps `agent-sandbox` warm pool (gVisor `runsc` on tainted sandbox nodes)
+#   - Zero-secret mTLS sandbox boundary + default-deny sandbox egress NetworkPolicy
+#
+# Prerequisites before `helm upgrade --install`:
+#   1. Create namespaces & label workbench namespace:
+#        kubectl create namespace workbench
+#        kubectl label namespace workbench pod-security.kubernetes.io/enforce=restricted
+#        kubectl create namespace workbench-sandboxes
+#        kubectl label namespace workbench-sandboxes pod-security.kubernetes.io/enforce=restricted
+#
+#   2. Mount Corporate CA bundle & Sandbox mTLS PKI:
+#        kubectl -n workbench create configmap corp-root-ca --from-file=ca.crt=/path/to/corp-ca.pem
+#        kubectl -n workbench create secret tls vllm-mtls-client --cert=vllm-client.crt --key=vllm-client.key
+#        kubectl -n workbench create secret tls workbench-sandbox-client-tls --cert=sb-client.crt --key=sb-client.key
+#        kubectl -n workbench create configmap workbench-sandbox-server-ca --from-file=ca.crt=/path/to/sb-server-ca.pem
+#        # Sandbox server TLS cert + public client CA ONLY in workbench-sandboxes (zero app secrets!):
+#        kubectl -n workbench-sandboxes create secret tls workbench-sandbox-server-tls --cert=sb-server.crt --key=sb-server.key
+#        kubectl -n workbench-sandboxes create configmap workbench-sandbox-client-ca --from-file=client-ca.crt=/path/to/sb-client-ca.pem
+#
+#   3. Provision Secret `tracehound-workbench-secrets` (via Vault / ExternalSecrets or kubectl):
+#        kubectl -n workbench create secret generic tracehound-workbench-secrets \
+#          --from-literal=WORKBENCH_PG_API_DSN='postgresql://workbench:STRONG_PASS@pgbouncer.db.corp.internal:6432/workbench?sslmode=verify-full&sslrootcert=/etc/workbench/certs/ca.crt' \
+#          --from-literal=WORKBENCH_PG_WORKER_DSN='postgresql://workbench:STRONG_PASS@pg-primary.db.corp.internal:5432/workbench?sslmode=verify-full&sslrootcert=/etc/workbench/certs/ca.crt' \
+#          --from-literal=WORKBENCH_ENCRYPTION_KEY='<base64-encoded-32-byte-key>' \
+#          --from-literal=OKTA_CLIENT_SECRET='<okta-bff-client-secret>' \
+#          --from-literal=WORKBENCH_S3_ACCESS_KEY='<nutanix-objects-access-key>' \
+#          --from-literal=WORKBENCH_S3_SECRET_KEY='<nutanix-objects-secret-key>' \
+#          --from-literal=WORKBENCH_QDRANT_API_KEY='<qdrant-api-key>' \
+#          --from-literal=WORKBENCH_EMBED_API_KEY='<vllm-embed-api-key>' \
+#          --from-literal=WORKBENCH_LLM_API_KEY='<vllm-llm-api-key>'
+#
+#   4. Taint & label dedicated sandbox worker nodes (gVisor RuntimeClass installed):
+#        kubectl label nodes <sandbox-node> workload=sandbox
+#        kubectl taint nodes <sandbox-node> workload=sandbox:NoSchedule
+#
+#   5. Deploy:
+#        helm upgrade --install tracehound-workbench deploy/helm/tracehound-workbench \
+#          --namespace workbench \
+#          -f deploy/helm/tracehound-workbench/values-production.yaml
+
+imagePullSecrets:
+  - name: internal-registry-creds
+
+image:
+  api:
+    repository: registry.corp.internal/platform/tracehound-workbench-api
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  worker:
+    repository: registry.corp.internal/platform/tracehound-workbench-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  web:
+    repository: registry.corp.internal/platform/tracehound-workbench-web
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  sandboxRunner:
+    repository: registry.corp.internal/platform/tracehound-sandbox-runner
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+
+migrate:
+  enabled: true
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+# Horizontally scaled stateless API (5,000 employees, concurrent SSE agent streams)
+api:
+  replicaCount: 4
+  port: 8001
+  terminationGracePeriodSeconds: 90
+  preStopSleepSeconds: 5
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "4Gi"
+  autoscaling:
+    enabled: true
+    minReplicas: 4
+    maxReplicas: 24
+    targetCPUUtilizationPercentage: 65
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: true
+    minAvailable: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: api
+
+# Async PDF/image/Qdrant/reaper/GC workers (direct PostgreSQL DSN for advisory locks)
+worker:
+  replicaCount: 3
+  metricsPort: 9091
+  terminationGracePeriodSeconds: 90
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "6Gi"
+  pdb:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: worker
+
+# Unprivileged Nginx SPA frontend (:8080)
+web:
+  replicaCount: 3
+  port: 8080
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  resources:
+    requests:
+      cpu: "150m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: web
+
+ingress:
+  enabled: true
+  className: nginx
+  host: workbench.corp.internal
+  annotations:
+    cert-manager.io/cluster-issuer: corp-vault-issuer
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "12m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  tls:
+    - secretName: workbench-ingress-tls
+      hosts:
+        - workbench.corp.internal
+
+# Corporate PKI CA bundle + optional mTLS client cert for vLLM GPU cluster
+tls:
+  caBundleConfigMap: "corp-root-ca"
+  caBundleKey: "ca.crt"
+  injectCaBundleEnv: true
+  clientCertSecret: "vllm-mtls-client"
+  injectClientCertEnv: true
+
+env:
+  WORKBENCH_CONFIG_PATH: "/app/config/production/workbench.yaml"
+  WORKBENCH_ENV: "production"
+  WORKBENCH_PUBLIC_ORIGIN: "https://workbench.corp.internal"
+  WORKBENCH_LOG_LEVEL: "INFO"
+
+  # Direct Okta OIDC Auth Code + PKCE BFF (shared Custom Auth Server with Tracehound)
+  WORKBENCH_AUTH_MODE: "okta_bff"
+  WORKBENCH_COOKIE_SECURE: "true"
+  WORKBENCH_COOKIE_NAME: "__Host-wb_session"
+  OKTA_ISSUER: "https://company.okta.com/oauth2/aus-tracehound"
+  OKTA_CLIENT_ID: "0oa-workbench-prod-client"
+  OKTA_REDIRECT_URI: "https://workbench.corp.internal/v1/auth/callback"
+  OKTA_AUDIENCE: "api://tracehound"
+
+  # AES-256-GCM envelope encryption active key ID (key material in Secret)
+  WORKBENCH_ENCRYPTION_KEY_ID: "prod-k1"
+
+  # Qdrant room vector store (`workbench_room_artifacts`, TLS enabled)
+  WORKBENCH_QDRANT_URL: "https://qdrant.tracehound.svc.cluster.local:6333"
+
+  # Nutanix Objects S3 (SigV4 path-style addressing, corporate CA verified)
+  WORKBENCH_S3_ENDPOINT: "https://objects.corp.internal"
+  WORKBENCH_S3_PUBLIC_ENDPOINT: "https://objects.corp.internal"
+  WORKBENCH_S3_BUCKET: "tracehound-workbench-prod"
+  WORKBENCH_S3_REGION: "us-east-1"
+
+  # Tracehound Search & Built-in MCP (forwards user's Okta JWT)
+  TRACEHOUND_BASE_URL: "http://tracehound-api.tracehound.svc.cluster.local:8000"
+  TRACEHOUND_MCP_URL: "http://tracehound-api.tracehound.svc.cluster.local:8000/mcp"
+  TRACEHOUND_AUTH_MODE: "okta_passthrough"
+
+  # On-prem vLLM GPU Cluster endpoints
+  WORKBENCH_EMBED_PROVIDER: "openai_compatible"
+  WORKBENCH_EMBED_BASE_URL: "https://vllm-embed.gpu.corp.internal:8000/v1"
+  WORKBENCH_EMBED_MODEL: "google/embeddinggemma-300m"
+  WORKBENCH_LLM_PROVIDER: "openai_compatible"
+  WORKBENCH_LLM_BASE_URL: "https://vllm-llm.gpu.corp.internal:8000/v1"
+  WORKBENCH_LLM_MODEL: "Qwen/Qwen2.5-32B-Instruct"
+
+  # Internal MCP SSRF & TLS enforcement
+  WORKBENCH_MCP_REQUIRE_HTTPS: "true"
+
+  # Code Execution Sandbox control-plane settings
+  WORKBENCH_SANDBOX_ENABLED: "true"
+  WORKBENCH_SANDBOX_BACKEND: "k8s_agent_sandbox"
+
+# Operator-managed Secret (must contain both WORKBENCH_PG_API_DSN for PgBouncer :6432
+# and WORKBENCH_PG_WORKER_DSN for direct PostgreSQL :5432 advisory locks).
+existingSecret: "tracehound-workbench-secrets"
+
+# Untrusted Code Execution Plane: gVisor warm pool on tainted nodes
+sandbox:
+  enabled: true
+  backend: "k8s_agent_sandbox"
+  namespace: "workbench-sandboxes"
+  createNamespace: true
+  runtimeClass: "gvisor"
+  templateName: "workbench-sandbox-template"
+  warmPoolName: "workbench-sandbox-pool"
+  runnerPort: 8088
+  warmPool:
+    replicas: 20
+  nodeSelector:
+    workload: sandbox
+  tolerations:
+    - key: "workload"
+      operator: "Equal"
+      value: "sandbox"
+      effect: "NoSchedule"
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+      ephemeral-storage: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+      ephemeral-storage: "2Gi"
+  workspaceSizeLimit: "2Gi"
+  tmpSizeLimit: "512Mi"
+  mtls:
+    clientCertSecret: "workbench-sandbox-client-tls"
+    serverCaConfigMap: "workbench-sandbox-server-ca"
+    serverCaKey: "ca.crt"
+    sandboxServerCertSecret: "workbench-sandbox-server-tls"
+    sandboxClientCaConfigMap: "workbench-sandbox-client-ca"
+    sandboxClientCaKey: "client-ca.crt"
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    labels:
+      release: kube-prometheus-stack
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ingress-nginx
+  monitoringNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: monitoring
+  dnsNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: kube-system
+  kubeApi:
+    port: 443
+    cidrs:
+      - "10.96.0.1/32"
+  okta:
+    ports:
+      - 443
+    cidrs:
+      - "10.10.0.0/16"
+  s3:
+    ports:
+      - 443
+    cidrs:
+      - "10.20.50.0/24"
+  postgres:
+    ports:
+      - 5432
+      - 6432
+    cidrs:
+      - "10.20.40.0/24"
+  qdrant:
+    ports:
+      - 6333
+      - 6334
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tracehound
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: qdrant
+  vllmCluster:
+    ports:
+      - 8000
+      - 443
+    cidrs:
+      - "10.30.0.0/16"
+  tracehound:
+    ports:
+      - 8000
+      - 8001
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tracehound
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: tracehound
+  internalMcp:
+    ports:
+      - 443
+    cidrs:
+      - "10.40.0.0/16"
+  sandbox:
+    packageMirror:
+      enabled: false
+      allowDns: false
+      ports:
+        - 443
+      cidrs: []
+  tracehoundIngressPolicy:
+    enabled: true
+    namespace: "tracehound"
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: tracehound
+        app.kubernetes.io/component: api
+    ports:
+      - 8000
+      - 8001

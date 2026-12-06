@@ -1,0 +1,108 @@
+app:
+  environment: ${WORKBENCH_ENV:-development}      # development | staging | production
+  public_origin: ${WORKBENCH_PUBLIC_ORIGIN:-http://localhost:8081}
+  allowed_origins:
+    - ${WORKBENCH_PUBLIC_ORIGIN:-http://localhost:8081}
+  log_level: ${WORKBENCH_LOG_LEVEL:-INFO}
+  log_json: true
+
+auth:
+  mode: ${WORKBENCH_AUTH_MODE:-none}              # okta_bff | none (dev only; blocked in prod)
+  cookie_secure: ${WORKBENCH_COOKIE_SECURE:-false}
+  cookie_name: ${WORKBENCH_COOKIE_NAME:-wb_session}  # prod: __Host-wb_session
+  idle_timeout_hours: 12
+  absolute_timeout_hours: 168
+  admin_groups: ["workbench-admins"]
+  okta:
+    issuer: ${OKTA_ISSUER:-}                      # Custom Auth Server issuer matching Tracehound
+    client_id: ${OKTA_CLIENT_ID:-}
+    client_secret: ${OKTA_CLIENT_SECRET:-}
+    redirect_uri: ${OKTA_REDIRECT_URI:-http://localhost:8081/v1/auth/callback}
+    audience: ${OKTA_AUDIENCE:-api://tracehound}
+    scopes: ["openid", "profile", "email", "offline_access", "groups"]
+    ca_bundle_path: ${WORKBENCH_CA_BUNDLE:-}
+
+encryption:
+  active_key_id: ${WORKBENCH_ENCRYPTION_KEY_ID:-dev-k1}
+  keys:
+    dev-k1: ${WORKBENCH_ENCRYPTION_KEY:-}         # 32-byte base64 key (required in prod)
+
+postgres:
+  api_dsn: ${WORKBENCH_PG_API_DSN:-postgresql://workbench:workbench@workbench-postgres:5432/workbench}
+  worker_dsn: ${WORKBENCH_PG_WORKER_DSN:-postgresql://workbench:workbench@workbench-postgres:5432/workbench}
+  pool_min_size: 2
+  pool_max_size: 20
+
+qdrant:
+  url: ${WORKBENCH_QDRANT_URL:-http://qdrant:6333}
+  api_key: ${WORKBENCH_QDRANT_API_KEY:-}
+  collection_name: workbench_room_artifacts
+
+storage:
+  backend: s3                                     # s3 | local_fs (unit tests only)
+  endpoint_url: ${WORKBENCH_S3_ENDPOINT:-http://minio:9000}
+  public_endpoint_url: ${WORKBENCH_S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+  bucket: ${WORKBENCH_S3_BUCKET:-workbench-artifacts}
+  region: ${WORKBENCH_S3_REGION:-us-east-1}
+  access_key_id: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+  secret_access_key: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+  addressing_style: path
+  ca_bundle_path: ${WORKBENCH_CA_BUNDLE:-}
+  default_room_quota_bytes: 2147483648            # 2 GiB
+  max_versions_per_artifact: 50
+  soft_delete_retention_days: 30
+
+tracehound:
+  base_url: ${TRACEHOUND_BASE_URL:-http://api:8000}
+  mcp_url: ${TRACEHOUND_MCP_URL:-http://api:8000/mcp}
+  auth_mode: ${TRACEHOUND_AUTH_MODE:-none}        # okta_passthrough | api_key | none
+  api_key: ${TRACEHOUND_API_KEY:-}
+  ca_bundle_path: ${WORKBENCH_CA_BUNDLE:-}
+
+models:
+  embedding:
+    provider: ${WORKBENCH_EMBED_PROVIDER:-openai_compatible}
+    base_url: ${WORKBENCH_EMBED_BASE_URL:-http://vllm:8000/v1}
+    api_key: ${WORKBENCH_EMBED_API_KEY:-EMPTY}
+    model: ${WORKBENCH_EMBED_MODEL:-google/embeddinggemma-300m}
+    dimensions: 768
+    truncate_dimensions: true
+    normalize_embeddings: true
+    ca_bundle_path: ${WORKBENCH_CA_BUNDLE:-}
+  llm:
+    provider: ${WORKBENCH_LLM_PROVIDER:-openai_compatible}  # openai_compatible | gemini_ai_studio
+    base_url: ${WORKBENCH_LLM_BASE_URL:-http://vllm:8000/v1}
+    api_key: ${WORKBENCH_LLM_API_KEY:-EMPTY}
+    model: ${WORKBENCH_LLM_MODEL:-Qwen/Qwen2.5-32B-Instruct}
+    supports_vision: false
+    max_tokens: 4096
+    timeout_seconds: 120
+    ca_bundle_path: ${WORKBENCH_CA_BUNDLE:-}
+
+mcp:
+  require_https: ${WORKBENCH_MCP_REQUIRE_HTTPS:-false}
+  allowed_domains: ["api", "*.corp.internal"]
+  allowed_ports: [443, 8000]                      # prod: [443]
+  blocked_cidrs: ["169.254.0.0/16", "fe80::/10"]  # prod: add K8s Pod/Service/DB/Qdrant CIDRs
+  allow_unauthenticated_custom: false
+  call_timeout_seconds: 30
+  max_response_bytes: 2097152
+
+sandbox:
+  enabled: ${WORKBENCH_SANDBOX_ENABLED:-true}
+  backend: ${WORKBENCH_SANDBOX_BACKEND:-docker}   # k8s_agent_sandbox | k8s_pod | docker
+  allow_docker_in_prod: false
+  namespace: workbench-sandboxes
+  runtime_class: gvisor
+  warm_pool_name: workbench-sandbox-pool
+  idle_timeout_minutes: 20
+  max_lifetime_minutes: 120
+  max_per_user: 2
+  max_global: 200
+  runner_client_cert_path: ${WORKBENCH_SANDBOX_CLIENT_CERT:-}
+  runner_client_key_path: ${WORKBENCH_SANDBOX_CLIENT_KEY:-}
+  runner_ca_bundle_path: ${WORKBENCH_SANDBOX_CA_BUNDLE:-}
+  docker:
+    host: ${WORKBENCH_DOCKER_HOST:-http://docker-socket-proxy:2375}
+    image: tracehound-sandbox-runner:latest
+    internal_network: workbench-sandbox-internal

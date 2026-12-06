@@ -1,0 +1,82 @@
+{{- if include "workbench.needsK8sSandboxApi" . }}
+# Strict namespace-scoped RBAC inside the sandbox namespace ONLY (zero ClusterRole / ClusterRoleBinding).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "workbench.fullname" . }}-sandbox-manager
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-rbac
+rules:
+  {{- if eq .Values.sandbox.backend "k8s_agent_sandbox" }}
+  - apiGroups:
+      - {{ .Values.sandbox.agentSandbox.extensionsApiGroup | default "extensions.agents.x-k8s.io" | quote }}
+    resources:
+      - sandboxclaims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+  - apiGroups:
+      - {{ .Values.sandbox.agentSandbox.extensionsApiGroup | default "extensions.agents.x-k8s.io" | quote }}
+    resources:
+      - sandboxwarmpools
+      - sandboxtemplates
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - {{ .Values.sandbox.agentSandbox.coreApiGroup | default "agents.x-k8s.io" | quote }}
+    resources:
+      - sandboxes
+    verbs:
+      - get
+      - list
+      - watch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+      - delete
+  {{- else if eq .Values.sandbox.backend "k8s_pod" }}
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "workbench.fullname" . }}-sandbox-manager
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-rbac
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "workbench.fullname" . }}-sandbox-manager
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "workbench.apiServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+  - kind: ServiceAccount
+    name: {{ include "workbench.workerServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

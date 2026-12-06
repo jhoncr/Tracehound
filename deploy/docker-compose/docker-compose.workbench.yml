@@ -1,0 +1,348 @@
+# Tracehound Workbench Docker Compose Overlay
+#
+# Usage (overlay with Tracehound search stack):
+#   docker compose \
+#     -f deploy/docker-compose/docker-compose.yml \
+#     -f deploy/docker-compose/docker-compose.workbench.yml \
+#     up -d --build
+#
+# Optional: build the local sandbox runner image before running sandboxed code:
+#   docker compose \
+#     -f deploy/docker-compose/docker-compose.yml \
+#     -f deploy/docker-compose/docker-compose.workbench.yml \
+#     --profile sandbox-build build sandbox-runner-image
+
+services:
+  workbench-postgres:
+    image: postgres:16-alpine
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${WORKBENCH_POSTGRES_USER:-workbench}
+      POSTGRES_PASSWORD: ${WORKBENCH_POSTGRES_PASSWORD:-workbench}
+      POSTGRES_DB: ${WORKBENCH_POSTGRES_DB:-workbench}
+    volumes:
+      - workbench_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${WORKBENCH_POSTGRES_USER:-workbench} -d ${WORKBENCH_POSTGRES_DB:-workbench}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - default
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    security_opt:
+      - no-new-privileges:true
+    command: server /data --console-address ":9001"
+    ports:
+      - "${WORKBENCH_MINIO_PORT:-9000}:9000"
+      - "${WORKBENCH_MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${WORKBENCH_PUBLIC_ORIGIN:-http://localhost:8081}
+    volumes:
+      - workbench_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - default
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-02-21T16-00-46Z
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+      WORKBENCH_S3_BUCKET: ${WORKBENCH_S3_BUCKET:-workbench-artifacts}
+      WORKBENCH_PUBLIC_ORIGIN: ${WORKBENCH_PUBLIC_ORIGIN:-http://localhost:8081}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$WORKBENCH_S3_BUCKET"
+        mc anonymous set none "local/$$WORKBENCH_S3_BUCKET"
+        cat <<EOF >/tmp/cors.xml
+        <CORSConfiguration>
+          <CORSRule>
+            <AllowedOrigin>$${WORKBENCH_PUBLIC_ORIGIN}</AllowedOrigin>
+            <AllowedMethod>PUT</AllowedMethod>
+            <AllowedMethod>GET</AllowedMethod>
+            <AllowedMethod>HEAD</AllowedMethod>
+            <AllowedHeader>Content-Type</AllowedHeader>
+            <AllowedHeader>Content-MD5</AllowedHeader>
+            <AllowedHeader>x-amz-*</AllowedHeader>
+            <ExposeHeader>ETag</ExposeHeader>
+            <MaxAgeSeconds>3600</MaxAgeSeconds>
+          </CORSRule>
+        </CORSConfiguration>
+        EOF
+        mc cors set "local/$$WORKBENCH_S3_BUCKET" /tmp/cors.xml || true
+        if ! mc ilm rule ls "local/$$WORKBENCH_S3_BUCKET" 2>/dev/null | grep -q "pending/"; then
+          mc ilm rule add --prefix "pending/" --expire-days 1 "local/$$WORKBENCH_S3_BUCKET"
+        fi
+    networks:
+      - default
+    restart: "no"
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
+    environment:
+      # Strict allowlist: containers + networks + POST only; all other Docker APIs disabled.
+      CONTAINERS: "1"
+      NETWORKS: "1"
+      POST: "1"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      INFO: "0"
+      NODES: "0"
+      PING: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VERSION: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - workbench-docker-proxy
+    restart: unless-stopped
+
+  workbench-migrate:
+    build:
+      context: ../..
+      dockerfile: workbench/Dockerfile
+      target: workbench-api
+    security_opt:
+      - no-new-privileges:true
+    command: ["workbench", "migrate"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WORKBENCH_CONFIG_PATH: ${WORKBENCH_CONFIG_PATH:-/app/config/workbench.yaml}
+      WORKBENCH_ENV: ${WORKBENCH_ENV:-development}
+      WORKBENCH_PG_API_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_PG_WORKER_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_QDRANT_URL: ${WORKBENCH_QDRANT_URL:-http://qdrant:6333}
+      WORKBENCH_QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      WORKBENCH_S3_ENDPOINT: http://minio:9000
+      WORKBENCH_S3_PUBLIC_ENDPOINT: ${WORKBENCH_S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      WORKBENCH_S3_BUCKET: ${WORKBENCH_S3_BUCKET:-workbench-artifacts}
+      WORKBENCH_S3_ACCESS_KEY: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+      WORKBENCH_S3_SECRET_KEY: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+      TRACEHOUND_BASE_URL: ${TRACEHOUND_BASE_URL:-http://api:8000}
+      TRACEHOUND_MCP_URL: ${TRACEHOUND_MCP_URL:-http://api:8000/mcp}
+      TRACEHOUND_AUTH_MODE: ${TRACEHOUND_AUTH_MODE:-none}
+    volumes:
+      - ../../workbench/config:/app/config:ro
+      - workbench_fastembed_cache:/var/cache/workbench/fastembed
+    depends_on:
+      workbench-postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - default
+    restart: "no"
+
+  workbench-api:
+    build:
+      context: ../..
+      dockerfile: workbench/Dockerfile
+      target: workbench-api
+    security_opt:
+      - no-new-privileges:true
+    command: ["workbench", "serve-api", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "${WORKBENCH_API_PORT:-8001}:8001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WORKBENCH_CONFIG_PATH: ${WORKBENCH_CONFIG_PATH:-/app/config/workbench.yaml}
+      WORKBENCH_ENV: ${WORKBENCH_ENV:-development}
+      WORKBENCH_PUBLIC_ORIGIN: ${WORKBENCH_PUBLIC_ORIGIN:-http://localhost:8081}
+      WORKBENCH_AUTH_MODE: ${WORKBENCH_AUTH_MODE:-none}
+      WORKBENCH_COOKIE_SECURE: ${WORKBENCH_COOKIE_SECURE:-false}
+      WORKBENCH_COOKIE_NAME: ${WORKBENCH_COOKIE_NAME:-wb_session}
+      WORKBENCH_ENCRYPTION_KEY_ID: ${WORKBENCH_ENCRYPTION_KEY_ID:-dev-k1}
+      WORKBENCH_ENCRYPTION_KEY: ${WORKBENCH_ENCRYPTION_KEY:-}
+      WORKBENCH_PG_API_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_PG_WORKER_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_QDRANT_URL: ${WORKBENCH_QDRANT_URL:-http://qdrant:6333}
+      WORKBENCH_QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      WORKBENCH_S3_ENDPOINT: http://minio:9000
+      WORKBENCH_S3_PUBLIC_ENDPOINT: ${WORKBENCH_S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      WORKBENCH_S3_BUCKET: ${WORKBENCH_S3_BUCKET:-workbench-artifacts}
+      WORKBENCH_S3_ACCESS_KEY: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+      WORKBENCH_S3_SECRET_KEY: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+      TRACEHOUND_BASE_URL: ${TRACEHOUND_BASE_URL:-http://api:8000}
+      TRACEHOUND_MCP_URL: ${TRACEHOUND_MCP_URL:-http://api:8000/mcp}
+      TRACEHOUND_AUTH_MODE: ${TRACEHOUND_AUTH_MODE:-none}
+      WORKBENCH_SANDBOX_ENABLED: ${WORKBENCH_SANDBOX_ENABLED:-true}
+      WORKBENCH_SANDBOX_BACKEND: ${WORKBENCH_SANDBOX_BACKEND:-docker}
+      WORKBENCH_DOCKER_HOST: http://docker-socket-proxy:2375
+      WORKBENCH_SANDBOX_IMAGE: ${WORKBENCH_SANDBOX_IMAGE:-tracehound-sandbox-runner:latest}
+      WORKBENCH_SANDBOX_NETWORK: workbench-sandbox-internal
+    volumes:
+      - ../../workbench/config:/app/config:ro
+      - workbench_fastembed_cache:/var/cache/workbench/fastembed
+      # NOTE: Raw /var/run/docker.sock is NEVER mounted here; use docker-socket-proxy only.
+    depends_on:
+      workbench-migrate:
+        condition: service_completed_successfully
+      docker-socket-proxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: ${WORKBENCH_API_MEM_LIMIT:-3G}
+    networks:
+      - default
+      - workbench-sandbox-internal
+      - workbench-docker-proxy
+    restart: unless-stopped
+
+  workbench-worker:
+    build:
+      context: ../..
+      dockerfile: workbench/Dockerfile
+      target: workbench-worker
+    security_opt:
+      - no-new-privileges:true
+    command: ["workbench", "run-worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WORKBENCH_CONFIG_PATH: ${WORKBENCH_CONFIG_PATH:-/app/config/workbench.yaml}
+      WORKBENCH_ENV: ${WORKBENCH_ENV:-development}
+      WORKBENCH_AUTH_MODE: ${WORKBENCH_AUTH_MODE:-none}
+      WORKBENCH_ENCRYPTION_KEY_ID: ${WORKBENCH_ENCRYPTION_KEY_ID:-dev-k1}
+      WORKBENCH_ENCRYPTION_KEY: ${WORKBENCH_ENCRYPTION_KEY:-}
+      WORKBENCH_PG_API_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_PG_WORKER_DSN: postgresql://${WORKBENCH_POSTGRES_USER:-workbench}:${WORKBENCH_POSTGRES_PASSWORD:-workbench}@workbench-postgres:5432/${WORKBENCH_POSTGRES_DB:-workbench}
+      WORKBENCH_QDRANT_URL: ${WORKBENCH_QDRANT_URL:-http://qdrant:6333}
+      WORKBENCH_QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      WORKBENCH_S3_ENDPOINT: http://minio:9000
+      WORKBENCH_S3_PUBLIC_ENDPOINT: ${WORKBENCH_S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      WORKBENCH_S3_BUCKET: ${WORKBENCH_S3_BUCKET:-workbench-artifacts}
+      WORKBENCH_S3_ACCESS_KEY: ${WORKBENCH_S3_ACCESS_KEY:-minioadmin}
+      WORKBENCH_S3_SECRET_KEY: ${WORKBENCH_S3_SECRET_KEY:-minioadmin}
+      WORKBENCH_SANDBOX_ENABLED: ${WORKBENCH_SANDBOX_ENABLED:-true}
+      WORKBENCH_SANDBOX_BACKEND: ${WORKBENCH_SANDBOX_BACKEND:-docker}
+      WORKBENCH_DOCKER_HOST: http://docker-socket-proxy:2375
+      WORKBENCH_SANDBOX_NETWORK: workbench-sandbox-internal
+    volumes:
+      - ../../workbench/config:/app/config:ro
+      - workbench_fastembed_cache:/var/cache/workbench/fastembed
+    depends_on:
+      workbench-migrate:
+        condition: service_completed_successfully
+      docker-socket-proxy:
+        condition: service_started
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${WORKBENCH_WORKER_MEM_LIMIT:-4G}
+    networks:
+      - default
+      - workbench-docker-proxy
+    restart: unless-stopped
+
+  workbench-web:
+    build:
+      context: ../..
+      dockerfile: workbench/Dockerfile
+      target: workbench-web
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${WORKBENCH_WEB_PORT:-8081}:8080"
+    environment:
+      API_UPSTREAM: workbench-api:8001
+      S3_PUBLIC_ORIGIN: ${WORKBENCH_S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+    depends_on:
+      workbench-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/nginx-health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 15s
+    networks:
+      - default
+    restart: unless-stopped
+
+  sandbox-runner-image:
+    image: ${WORKBENCH_SANDBOX_IMAGE:-tracehound-sandbox-runner:latest}
+    build:
+      context: ../..
+      dockerfile: workbench/Dockerfile
+      target: sandbox-runner
+    profiles:
+      - sandbox-build
+    networks:
+      - workbench-sandbox-internal
+    restart: "no"
+
+networks:
+  default:
+    name: ${TRACEHOUND_NETWORK:-tracehound_default}
+  workbench-sandbox-internal:
+    name: workbench-sandbox-internal
+    driver: bridge
+    internal: true
+  workbench-docker-proxy:
+    driver: bridge
+    internal: true
+
+volumes:
+  workbench_postgres_data:
+  workbench_minio_data:
+  workbench_fastembed_cache:

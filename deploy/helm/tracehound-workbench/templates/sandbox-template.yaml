@@ -1,0 +1,128 @@
+{{- if and .Values.sandbox.enabled (eq .Values.sandbox.backend "k8s_agent_sandbox") }}
+apiVersion: {{ .Values.sandbox.agentSandbox.extensionsApiVersion | default "extensions.agents.x-k8s.io/v1alpha1" }}
+kind: SandboxTemplate
+metadata:
+  name: {{ .Values.sandbox.templateName }}
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-runner
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        {{- include "workbench.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: sandbox-runner
+    spec:
+      runtimeClassName: {{ .Values.sandbox.runtimeClass | default "gvisor" }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.sandbox.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sandbox.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: sandbox-runner
+          image: "{{ .Values.image.sandboxRunner.repository }}:{{ .Values.image.sandboxRunner.tag }}"
+          imagePullPolicy: {{ .Values.image.sandboxRunner.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: runner
+              containerPort: {{ .Values.sandbox.runnerPort | default 8088 }}
+              protocol: TCP
+          env:
+            # Zero-credential execution boundary: NEVER inject app secrets, Okta JWTs,
+            # S3 keys, LLM keys, or static bearer tokens into sandbox pods.
+            - name: SANDBOX_RUNNER_PORT
+              value: {{ .Values.sandbox.runnerPort | default 8088 | quote }}
+            {{- if .Values.sandbox.mtls.sandboxServerCertSecret }}
+            - name: SANDBOX_TLS_CERT_PATH
+              value: "/etc/sandbox/certs/server/tls.crt"
+            - name: SANDBOX_TLS_KEY_PATH
+              value: "/etc/sandbox/certs/server/tls.key"
+            {{- end }}
+            {{- if .Values.sandbox.mtls.sandboxClientCaConfigMap }}
+            - name: SANDBOX_TLS_CLIENT_CA_PATH
+              value: "/etc/sandbox/certs/client-ca.crt"
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: runner
+              {{- if .Values.sandbox.mtls.sandboxServerCertSecret }}
+              scheme: HTTPS
+              {{- end }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: runner
+              {{- if .Values.sandbox.mtls.sandboxServerCertSecret }}
+              scheme: HTTPS
+              {{- end }}
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.sandbox.mtls.sandboxServerCertSecret }}
+            - name: sandbox-server-cert
+              mountPath: /etc/sandbox/certs/server
+              readOnly: true
+            {{- end }}
+            {{- if .Values.sandbox.mtls.sandboxClientCaConfigMap }}
+            - name: sandbox-client-ca
+              mountPath: /etc/sandbox/certs/client-ca.crt
+              subPath: {{ .Values.sandbox.mtls.sandboxClientCaKey | default "client-ca.crt" }}
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.sandbox.resources | nindent 12 }}
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: {{ .Values.sandbox.workspaceSizeLimit | default "2Gi" }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.sandbox.tmpSizeLimit | default "512Mi" }}
+        {{- if .Values.sandbox.mtls.sandboxServerCertSecret }}
+        - name: sandbox-server-cert
+          secret:
+            secretName: {{ .Values.sandbox.mtls.sandboxServerCertSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.sandbox.mtls.sandboxClientCaConfigMap }}
+        - name: sandbox-client-ca
+          configMap:
+            name: {{ .Values.sandbox.mtls.sandboxClientCaConfigMap }}
+            defaultMode: 0444
+        {{- end }}
+{{- end }}

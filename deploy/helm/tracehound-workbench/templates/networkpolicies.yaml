@@ -1,0 +1,345 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.sandbox.enabled }}
+# ---------------------------------------------------------------------------
+# 1. Sandbox Execution Plane Isolation (Namespace: workbench-sandboxes)
+#    - Default-deny ALL egress (egress: []) unless internal package mirror is enabled.
+#    - Ingress ONLY from workbench-api pods in the control-plane namespace on TCP :8088.
+#    - Blocks sandbox-to-sandbox traffic, cloud metadata, K8s API, DBs, and intranet.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "workbench.fullname" . }}-sandbox-isolation
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-isolation
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "workbench.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.sandbox.runnerPort | default 8088 }}
+  {{- if and .Values.networkPolicy.sandbox.packageMirror.enabled .Values.networkPolicy.sandbox.packageMirror.cidrs }}
+  egress:
+    {{- if .Values.networkPolicy.sandbox.packageMirror.allowDns }}
+    - to:
+        {{- if .Values.networkPolicy.dnsNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    - to:
+        {{- range .Values.networkPolicy.sandbox.packageMirror.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.sandbox.packageMirror.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
+---
+{{- end }}
+# ---------------------------------------------------------------------------
+# 2. Workbench Control-Plane NetworkPolicy (Namespace: workbench)
+#    - Restricts ingress to intra-release, Ingress controller, and Prometheus.
+#    - Restricts egress to Okta, Nutanix S3, Postgres/PgBouncer, Qdrant, vLLM,
+#      Tracehound (/v1/* & /mcp), allowlisted internal MCPs, K8s API, and
+#      workbench-sandboxes:8088.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "workbench.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "workbench.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Intra-release traffic (e.g. workbench-web nginx -> workbench-api)
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "workbench.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    # Ingress controller -> API & Web
+    {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        - protocol: TCP
+          port: {{ .Values.web.port }}
+    {{- end }}
+    # Prometheus scraping /metrics on API & Worker
+    {{- if .Values.networkPolicy.monitoringNamespaceSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+        - protocol: TCP
+          port: {{ .Values.worker.metricsPort | default 9091 }}
+    {{- end }}
+  egress:
+    # Intra-release communication (workbench-web -> workbench-api)
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "workbench.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    # CoreDNS / kube-dns resolution
+    - to:
+        {{- if .Values.networkPolicy.dnsNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Egress to sandbox-runner pods in workbench-sandboxes on TCP :8088
+    {{- if .Values.sandbox.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.sandbox.namespace }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.sandbox.runnerPort | default 8088 }}
+    {{- end }}
+    # Egress to Kubernetes API server (required for k8s_agent_sandbox / k8s_pod backends)
+    {{- if and (include "workbench.needsK8sSandboxApi" .) .Values.networkPolicy.kubeApi.cidrs }}
+    - to:
+        {{- range .Values.networkPolicy.kubeApi.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.kubeApi.port | default 443 }}
+    {{- end }}
+    # Egress to Okta Custom Authorization Server (OIDC / JWKS / token / revoke)
+    {{- if .Values.networkPolicy.okta.cidrs }}
+    - to:
+        {{- range .Values.networkPolicy.okta.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.okta.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to Nutanix Objects S3
+    {{- if or .Values.networkPolicy.s3.cidrs .Values.networkPolicy.s3.namespaceSelector .Values.networkPolicy.s3.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.s3.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $s3Peer := dict }}
+        {{- if .Values.networkPolicy.s3.namespaceSelector }}
+        {{- $_ := set $s3Peer "namespaceSelector" .Values.networkPolicy.s3.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.s3.podSelector }}
+        {{- $_ := set $s3Peer "podSelector" .Values.networkPolicy.s3.podSelector }}
+        {{- end }}
+        {{- if $s3Peer }}
+        {{- list $s3Peer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.s3.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to PostgreSQL & PgBouncer
+    {{- if or .Values.networkPolicy.postgres.cidrs .Values.networkPolicy.postgres.namespaceSelector .Values.networkPolicy.postgres.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.postgres.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $pgPeer := dict }}
+        {{- if .Values.networkPolicy.postgres.namespaceSelector }}
+        {{- $_ := set $pgPeer "namespaceSelector" .Values.networkPolicy.postgres.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.postgres.podSelector }}
+        {{- $_ := set $pgPeer "podSelector" .Values.networkPolicy.postgres.podSelector }}
+        {{- end }}
+        {{- if $pgPeer }}
+        {{- list $pgPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.postgres.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to Qdrant (workbench_room_artifacts)
+    {{- if or .Values.networkPolicy.qdrant.cidrs .Values.networkPolicy.qdrant.namespaceSelector .Values.networkPolicy.qdrant.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.qdrant.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $qdrantPeer := dict }}
+        {{- if .Values.networkPolicy.qdrant.namespaceSelector }}
+        {{- $_ := set $qdrantPeer "namespaceSelector" .Values.networkPolicy.qdrant.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.qdrant.podSelector }}
+        {{- $_ := set $qdrantPeer "podSelector" .Values.networkPolicy.qdrant.podSelector }}
+        {{- end }}
+        {{- if $qdrantPeer }}
+        {{- list $qdrantPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.qdrant.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to vLLM / Gemini Cluster
+    {{- if or .Values.networkPolicy.vllmCluster.cidrs .Values.networkPolicy.vllmCluster.namespaceSelector .Values.networkPolicy.vllmCluster.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.vllmCluster.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $vllmPeer := dict }}
+        {{- if .Values.networkPolicy.vllmCluster.namespaceSelector }}
+        {{- $_ := set $vllmPeer "namespaceSelector" .Values.networkPolicy.vllmCluster.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.vllmCluster.podSelector }}
+        {{- $_ := set $vllmPeer "podSelector" .Values.networkPolicy.vllmCluster.podSelector }}
+        {{- end }}
+        {{- if $vllmPeer }}
+        {{- list $vllmPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.vllmCluster.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to Tracehound Search API & Built-in /mcp
+    {{- if or .Values.networkPolicy.tracehound.cidrs .Values.networkPolicy.tracehound.namespaceSelector .Values.networkPolicy.tracehound.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.tracehound.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $thPeer := dict }}
+        {{- if .Values.networkPolicy.tracehound.namespaceSelector }}
+        {{- $_ := set $thPeer "namespaceSelector" .Values.networkPolicy.tracehound.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.tracehound.podSelector }}
+        {{- $_ := set $thPeer "podSelector" .Values.networkPolicy.tracehound.podSelector }}
+        {{- end }}
+        {{- if $thPeer }}
+        {{- list $thPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.tracehound.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # Egress to allowlisted internal MCP servers (*.corp.internal)
+    {{- if or .Values.networkPolicy.internalMcp.cidrs .Values.networkPolicy.internalMcp.namespaceSelector .Values.networkPolicy.internalMcp.podSelector }}
+    - to:
+        {{- range .Values.networkPolicy.internalMcp.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- $mcpPeer := dict }}
+        {{- if .Values.networkPolicy.internalMcp.namespaceSelector }}
+        {{- $_ := set $mcpPeer "namespaceSelector" .Values.networkPolicy.internalMcp.namespaceSelector }}
+        {{- end }}
+        {{- if .Values.networkPolicy.internalMcp.podSelector }}
+        {{- $_ := set $mcpPeer "podSelector" .Values.networkPolicy.internalMcp.podSelector }}
+        {{- end }}
+        {{- if $mcpPeer }}
+        {{- list $mcpPeer | toYaml | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.internalMcp.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if .Values.networkPolicy.tracehoundIngressPolicy.enabled }}
+---
+# ---------------------------------------------------------------------------
+# 3. Optional Cross-Namespace NetworkPolicy in Tracehound Namespace
+#    Allows Tracehound API/MCP pods to accept ingress ONLY from workbench-api.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "workbench.fullname" . }}-allow-from-workbench
+  namespace: {{ .Values.networkPolicy.tracehoundIngressPolicy.namespace | default "tracehound" }}
+  labels:
+    {{- include "workbench.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tracehound-bridge
+spec:
+  podSelector:
+    {{- toYaml .Values.networkPolicy.tracehoundIngressPolicy.podSelector | nindent 4 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "workbench.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: api
+      ports:
+        {{- range .Values.networkPolicy.tracehoundIngressPolicy.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

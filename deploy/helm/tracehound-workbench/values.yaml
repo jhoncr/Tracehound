@@ -1,0 +1,344 @@
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+image:
+  api:
+    repository: registry.internal/tracehound-workbench-api
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  worker:
+    repository: registry.internal/tracehound-workbench-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  web:
+    repository: registry.internal/tracehound-workbench-web
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  sandboxRunner:
+    repository: registry.internal/tracehound-sandbox-runner
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  # ServiceAccount name prefix/override. Dedicated SAs (<prefix>-api, <prefix>-worker, <prefix>-web)
+  # are created so ONLY api/worker receive namespace-scoped sandbox RBAC in workbench-sandboxes.
+  name: ""
+  # Always false at the ServiceAccount level; api/worker pods enable token automount
+  # ONLY when sandbox.backend is k8s_agent_sandbox or k8s_pod.
+  automountServiceAccountToken: false
+  annotations: {}
+
+migrate:
+  enabled: true
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+api:
+  replicaCount: 2
+  port: 8001
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 5
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "3Gi"
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+worker:
+  replicaCount: 2
+  metricsPort: 9091
+  terminationGracePeriodSeconds: 60
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+web:
+  replicaCount: 2
+  port: 8080
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+ingress:
+  enabled: true
+  className: nginx
+  host: workbench.internal
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "12m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  tls: []
+
+# Enterprise TLS / corporate CA & optional LLM mTLS client cert mounts
+tls:
+  # Existing ConfigMap OR Secret containing internal root/intermediate CA PEM bundle
+  caBundleConfigMap: ""
+  caBundleSecret: ""
+  caBundleKey: "ca.crt"
+  # Automatically injects WORKBENCH_CA_BUNDLE=/etc/workbench/certs/ca.crt when configured
+  injectCaBundleEnv: true
+  # Optional kubernetes.io/tls Secret containing tls.crt and tls.key for mTLS to vLLM
+  clientCertSecret: ""
+  injectClientCertEnv: true
+
+# Optional inline workbench.yaml override mounted at configFiles.mountPath
+configFiles:
+  mountPath: "/app/config/production"
+  workbenchYaml: ""
+
+# Non-secret runtime environment variables (rendered into <fullname>-env ConfigMap)
+env:
+  WORKBENCH_CONFIG_PATH: "/app/config/production/workbench.yaml"
+  WORKBENCH_ENV: "production"
+  WORKBENCH_PUBLIC_ORIGIN: "https://workbench.internal"
+  WORKBENCH_LOG_LEVEL: "INFO"
+  WORKBENCH_AUTH_MODE: "okta_bff"
+  WORKBENCH_COOKIE_SECURE: "true"
+  WORKBENCH_COOKIE_NAME: "__Host-wb_session"
+  OKTA_ISSUER: "https://company.okta.com/oauth2/aus-tracehound"
+  OKTA_CLIENT_ID: ""
+  OKTA_REDIRECT_URI: "https://workbench.internal/v1/auth/callback"
+  OKTA_AUDIENCE: "api://tracehound"
+  WORKBENCH_ENCRYPTION_KEY_ID: "prod-k1"
+  WORKBENCH_QDRANT_URL: "http://qdrant.tracehound.svc.cluster.local:6333"
+  WORKBENCH_S3_ENDPOINT: "https://objects.corp.internal"
+  WORKBENCH_S3_PUBLIC_ENDPOINT: "https://objects.corp.internal"
+  WORKBENCH_S3_BUCKET: "tracehound-workbench-artifacts"
+  WORKBENCH_S3_REGION: "us-east-1"
+  TRACEHOUND_BASE_URL: "http://tracehound-api.tracehound.svc.cluster.local:8000"
+  TRACEHOUND_MCP_URL: "http://tracehound-api.tracehound.svc.cluster.local:8000/mcp"
+  TRACEHOUND_AUTH_MODE: "okta_passthrough"
+  WORKBENCH_EMBED_PROVIDER: "openai_compatible"
+  WORKBENCH_EMBED_BASE_URL: "http://vllm-embed.gpu-cluster.svc.cluster.local:8000/v1"
+  WORKBENCH_EMBED_MODEL: "google/embeddinggemma-300m"
+  WORKBENCH_LLM_PROVIDER: "openai_compatible"
+  WORKBENCH_LLM_BASE_URL: "http://vllm-llm.gpu-cluster.svc.cluster.local:8000/v1"
+  WORKBENCH_LLM_MODEL: "Qwen/Qwen2.5-32B-Instruct"
+  WORKBENCH_MCP_REQUIRE_HTTPS: "true"
+  WORKBENCH_SANDBOX_ENABLED: "true"
+  WORKBENCH_SANDBOX_BACKEND: "k8s_agent_sandbox"
+
+# Secret management:
+# Option 1 (recommended): Operator-managed Secret referenced by existingSecret
+existingSecret: "tracehound-workbench-secrets"
+
+# Option 2: External Secrets Operator (ExternalSecret CRD syncing into <fullname>-secrets)
+externalSecret:
+  enabled: false
+  refreshInterval: "1h"
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+  targetSecretName: ""
+  data: []
+
+# Option 3: Chart-managed Secret (dev/staging only; do NOT commit real secrets in Git)
+secret:
+  create: false
+  stringData: {}
+
+# Untrusted code execution sandbox plane (Namespace: workbench-sandboxes)
+sandbox:
+  enabled: true
+  # k8s_agent_sandbox (production primary: SIG Apps CRDs) | k8s_pod (CRD-free fallback) | docker (dev only)
+  backend: "k8s_agent_sandbox"
+  namespace: "workbench-sandboxes"
+  createNamespace: true
+  runtimeClass: "gvisor"
+  templateName: "workbench-sandbox-template"
+  warmPoolName: "workbench-sandbox-pool"
+  runnerPort: 8088
+  agentSandbox:
+    coreApiGroup: "agents.x-k8s.io"
+    extensionsApiGroup: "extensions.agents.x-k8s.io"
+    extensionsApiVersion: "extensions.agents.x-k8s.io/v1alpha1"
+  warmPool:
+    replicas: 10
+  nodeSelector:
+    workload: sandbox
+  tolerations:
+    - key: "workload"
+      operator: "Equal"
+      value: "sandbox"
+      effect: "NoSchedule"
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+      ephemeral-storage: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+      ephemeral-storage: "2Gi"
+  workspaceSizeLimit: "2Gi"
+  tmpSizeLimit: "512Mi"
+  # Zero-secret mTLS boundary between workbench-api and sandbox-runner (:8088)
+  mtls:
+    # kubernetes.io/tls Secret in workbench namespace holding workbench-api's client cert + key
+    clientCertSecret: ""
+    # ConfigMap in workbench namespace holding CA cert verifying sandbox-runner server certs
+    serverCaConfigMap: ""
+    serverCaKey: "ca.crt"
+    # kubernetes.io/tls Secret in workbench-sandboxes namespace holding ONLY the sandbox-runner
+    # server TLS cert + key (signed by serverCaConfigMap; never app secrets or credentials)
+    sandboxServerCertSecret: ""
+    # ConfigMap in workbench-sandboxes namespace holding ONLY the PUBLIC client CA cert
+    # so sandbox-runner verifies workbench-api mTLS client certificates
+    sandboxClientCaConfigMap: ""
+    sandboxClientCaKey: "client-ca.crt"
+
+# Optional Prometheus Operator ServiceMonitor for API & Worker /metrics
+metrics:
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    bearerTokenSecret: {}
+
+# Kubernetes NetworkPolicies (sandbox default-deny egress + control-plane egress + Tracehound cross-ns)
+networkPolicy:
+  enabled: false
+  ingressControllerNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ingress-nginx
+  monitoringNamespaceSelector: {}
+  dnsNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: kube-system
+  # Control-plane egress to Kubernetes API server (needed when sandbox.backend is k8s_*)
+  kubeApi:
+    port: 443
+    cidrs: []
+  okta:
+    ports:
+      - 443
+    cidrs: []
+  s3:
+    ports:
+      - 443
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  postgres:
+    ports:
+      - 5432
+      - 6432
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  qdrant:
+    ports:
+      - 6333
+      - 6334
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  vllmCluster:
+    ports:
+      - 8000
+      - 443
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  tracehound:
+    ports:
+      - 8000
+      - 8001
+    cidrs: []
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tracehound
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: tracehound
+  internalMcp:
+    ports:
+      - 443
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+  extraEgress: []
+  # Sandbox namespace policy: default-deny egress (egress: []) unless packageMirror is enabled
+  sandbox:
+    packageMirror:
+      enabled: false
+      allowDns: false
+      ports:
+        - 443
+      cidrs: []
+  # Optional cross-namespace NetworkPolicy deployed into the Tracehound namespace
+  # allowing ingress ONLY from workbench-api pods in this release's namespace.
+  tracehoundIngressPolicy:
+    enabled: false
+    namespace: "tracehound"
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: tracehound
+        app.kubernetes.io/component: api
+    ports:
+      - 8000
+      - 8001

@@ -1,0 +1,16 @@
+apiVersion: v2
+name: tracehound-workbench
+description: Enterprise Okta-authenticated AI Workbench (Projects/Rooms, Nutanix S3 Artifacts, Skills, Internal MCPs, and gVisor/Kata Code Sandboxes) for Tracehound
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - tracehound
+  - workbench
+  - ai-agent
+  - mcp
+  - sandbox
+  - gvisor
+  - qdrant
+  - okta
+home: https://github.com/tracehound/tracehound

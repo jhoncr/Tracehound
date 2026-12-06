@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "workbench"
+version = "0.1.0"
+description = "Tracehound Workbench — Okta-authenticated AI workspace with Rooms, Artifacts, Skills, Internal MCPs, and Ephemeral Sandboxes."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "pyyaml>=6.0.2",
+    "httpx>=0.27.2",
+    "httpx2>=2.0.0",
+    "qdrant-client>=1.12.0,<1.14.0",
+    "fastembed>=0.4.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "mcp>=2.0.0,<3.0.0",
+    "pyjwt[crypto]>=2.9.0",
+    "cryptography>=43.0.0",
+    "prometheus-client>=0.21.0",
+    "typer>=0.12.5",
+    "structlog>=24.4.0",
+    "tenacity>=9.0.0",
+    "pillow>=10.0.0",
+    "sse-starlette>=2.0.0",
+    "python-multipart>=0.0.12",
+]
+
+[project.optional-dependencies]
+s3 = [
+    "boto3>=1.35.0",
+]
+media = [
+    "pypdf>=5.0.0",
+]
+k8s = [
+    "kubernetes>=31.0.0",
+]
+full = [
+    "boto3>=1.35.0",
+    "pypdf>=5.0.0",
+    "kubernetes>=31.0.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+    "mypy>=1.13.0",
+]
+
+[project.scripts]
+workbench = "workbench.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/workbench"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["workbench"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "src"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
