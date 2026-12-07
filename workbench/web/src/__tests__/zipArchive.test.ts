@@ -8,9 +8,12 @@ import { resetAllDbConnections } from "../storage/migrations";
 import { RoomSearchManager } from "../storage/roomBm25";
 import {
   exportRoomZip,
+  exportSkillBundleZip,
   exportWorkspaceZip,
+  importSkillBundle,
   importZipArchive,
   inspectZipArchive,
+  SKILL_FILE_LIMITS,
   ZIP_IMPORT_LIMITS,
   ZipSecurityError,
 } from "../storage/zipArchive";
@@ -44,6 +47,26 @@ describe("Unified .zip Export, Import & Security Hardening", () => {
       name: "SRE Postmortem",
       description: "Structured root-cause postmortem format",
       bodyMarkdown: "# SRE Postmortem\nAlways include timeline and action items.",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "references/checklist.md",
+      data: "- Verify timeline in UTC\n- Capture ENG tickets",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "templates/postmortem.md",
+      data: "# Incident Report\n## Root Cause\n",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "scripts/parse_metrics.py",
+      data: "def summarize(rows):\n    return len(rows)\n",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "scripts/collect_logs.sh",
+      data: "#!/bin/sh\nkubectl logs deploy/api\n",
     });
     const mcp = await srcRepo.savePersonalMcpServer({
       name: "Internal Jira MCP",
@@ -141,13 +164,26 @@ describe("Unified .zip Export, Import & Security Hardening", () => {
     const rawEntries = unzipSync(zipBytes);
     const entryNames = Object.keys(rawEntries);
 
-    // Verify human-readable + lossless TRD §5.3 layout
+    // Verify human-readable + lossless TRD §5.3 open SKILL.md bundle layout
     expect(entryNames).toContain("manifest/state.json");
     expect(entryNames).toContain("README.md");
     expect(entryNames).toContain("pins.json");
     expect(entryNames).toContain("artifacts/timeline.html");
-    expect(entryNames).toContain("skills/sre-postmortem.SKILL.md");
+    expect(entryNames).toContain("skills/sre-postmortem/SKILL.md");
+    expect(entryNames).toContain("skills/sre-postmortem/references/checklist.md");
+    expect(entryNames).toContain("skills/sre-postmortem/templates/postmortem.md");
+    expect(entryNames).toContain("skills/sre-postmortem/scripts/parse_metrics.py");
+    expect(entryNames).toContain("skills/sre-postmortem/scripts/collect_logs.sh");
     expect(entryNames.some((n) => /^chats\/01-.*\.md$/.test(n))).toBe(true);
+
+    // Verify manifest/state.json carries personalSkillFiles metadata without leaking opfsPath
+    const manifestJson = JSON.parse(decoder.decode(rawEntries["manifest/state.json"])) as {
+      personalSkillFiles: Array<Record<string, unknown>>;
+    };
+    expect(manifestJson.personalSkillFiles).toHaveLength(4);
+    for (const meta of manifestJson.personalSkillFiles) {
+      expect("opfsPath" in meta).toBe(false);
+    }
 
     // Verify ZERO credentials leaked into any file in the archive!
     for (const [, content] of Object.entries(rawEntries)) {
@@ -167,6 +203,12 @@ describe("Unified .zip Export, Import & Security Hardening", () => {
     expect(preview.artifactCount).toBe(1);
     expect(preview.pinnedDocCount).toBe(1);
     expect(preview.skills).toHaveLength(1);
+    expect(preview.skills[0].fileCount).toBe(4);
+    expect(preview.skills[0].bundledScripts).toEqual([
+      { relativePath: "scripts/collect_logs.sh", executableInPyodide: false },
+      { relativePath: "scripts/parse_metrics.py", executableInPyodide: true },
+    ]);
+    expect(preview.warnings.some((w) => /scripts\//i.test(w))).toBe(true);
     expect(preview.customMcpServers).toHaveLength(1);
 
     // Import into clean destination workspace WITH skills & MCPs disabled
@@ -202,6 +244,18 @@ describe("Unified .zip Export, Import & Security Hardening", () => {
     expect(resEnabled.importedRoomIds).toHaveLength(1);
     expect(resEnabled.importedSkillCount).toBe(1);
     expect(resEnabled.importedMcpCount).toBe(1);
+
+    // Verify imported personal skill bundled files round-tripped cleanly
+    const importedSkills = await dstRepo2.listPersonalSkills();
+    expect(importedSkills).toHaveLength(1);
+    const importedSkillFiles = await dstRepo2.listPersonalSkillFiles(importedSkills[0].id);
+    expect(importedSkillFiles).toHaveLength(4);
+    expect(
+      await dstRepo2.readPersonalSkillFileText(importedSkills[0].id, "references/checklist.md")
+    ).toContain("Verify timeline in UTC");
+    expect(
+      await dstRepo2.readPersonalSkillFileText(importedSkills[0].id, "scripts/parse_metrics.py")
+    ).toContain("def summarize");
 
     const newRoomId = resEnabled.importedRoomIds[0];
     const importedArtifacts = await dstRepo2.listArtifacts(newRoomId);
@@ -411,5 +465,258 @@ describe("Unified .zip Export, Import & Security Hardening", () => {
     }
     expect(countErr).toBeInstanceOf(ZipSecurityError);
     expect((countErr as ZipSecurityError).code).toBe("file_count_exceeded");
+  });
+
+  it("supports backwards-compatible import of legacy skills/<slug>.SKILL.md archives", async () => {
+    const legacyManifest = {
+      schemaVersion: 1,
+      scope: "room",
+      exportedAt: "2026-01-01T00:00:00Z",
+      rooms: [
+        {
+          id: "r-legacy",
+          name: "Legacy Export Room",
+          description: "Exported in v1 format",
+          systemInstructions: "",
+          defaultSearchScope: [],
+          enabledSkillIds: ["s-legacy", "extra-legacy"],
+          enabledMcpIds: [],
+          autoRunPython: false,
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      chats: [],
+      messages: [],
+      artifacts: [],
+      artifactVersions: [],
+      pinnedDocs: [],
+      personalSkills: [
+        {
+          id: "s-legacy",
+          slug: "legacy-rca",
+          name: "Legacy RCA",
+          description: "Old single-file skill",
+          bodyMarkdown: "# Legacy RCA\nStep 1: inspect logs.",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      personalMcpServers: [],
+      artifactVersionPaths: {},
+    };
+
+    const legacyZip = zipSync({
+      "manifest/state.json": encoder.encode(JSON.stringify(legacyManifest)),
+      "skills/legacy-rca.SKILL.md": encoder.encode(
+        '---\nname: "Legacy RCA"\nslug: "legacy-rca"\ndescription: "Old single-file skill"\n---\n\n# Legacy RCA\nStep 1: inspect logs.\n'
+      ),
+      "skills/extra-legacy.SKILL.md": encoder.encode(
+        '---\nname: "Extra Legacy"\nslug: "extra-legacy"\ndescription: "Discovered from legacy file"\n---\n\n# Extra\nWorks without manifest entry.\n'
+      ),
+    });
+
+    const preview = await inspectZipArchive(legacyZip);
+    expect(preview.scope).toBe("room");
+    expect(preview.skills.map((s) => s.slug).sort()).toEqual(["extra-legacy", "legacy-rca"]);
+    expect(preview.skills.every((s) => s.fileCount === 0)).toBe(true);
+    expect(preview.skills.every((s) => (s.bundledScripts?.length ?? 0) === 0)).toBe(true);
+    expect(preview.warnings.some((w) => /scripts\//i.test(w))).toBe(false);
+
+    const dstDb = uniqueDbName("zip-legacy-dst");
+    const dstDevice = new BrowserDeviceLocalStore({ dbName: dstDb });
+    const dstRepo = new IndexedDBOPFSAdapter(dstDevice, { dbName: dstDb });
+    const dstSearch = new RoomSearchManager(dstRepo, dstDevice);
+
+    const res = await importZipArchive(dstRepo, dstSearch, legacyZip, {
+      enableImportedSkills: true,
+      enableImportedMcpServers: false,
+    });
+    expect(res.importedRoomIds).toHaveLength(1);
+    expect(res.importedSkillCount).toBe(2);
+
+    const skills = await dstRepo.listPersonalSkills();
+    expect(skills.map((s) => s.slug).sort()).toEqual(["extra-legacy", "legacy-rca"]);
+
+    dstDevice.dispose();
+    dstRepo.dispose();
+  });
+
+  it("exports & imports standalone skill bundle .zip and standalone SKILL.md with preview script highlighting and security caps", async () => {
+    const srcDb = uniqueDbName("skill-bundle-src");
+    const srcDevice = new BrowserDeviceLocalStore({ dbName: srcDb });
+    const srcRepo = new IndexedDBOPFSAdapter(srcDevice, { dbName: srcDb });
+
+    const skill = await srcRepo.savePersonalSkill({
+      slug: "csv-profiler",
+      name: "CSV Profiler",
+      description: "Profiles CSV datasets with bundled Python helpers",
+      bodyMarkdown: "# CSV Profiler\nUse `scripts/profile.py` and `references/schema.md`.",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "references/schema.md",
+      data: "# Schema\nColumns: id, latency_ms",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "scripts/profile.py",
+      data: "import pandas as pd\ndef run(path): return pd.read_csv(path).describe()\n",
+    });
+    await srcRepo.savePersonalSkillFile({
+      skillId: skill.id,
+      relativePath: "scripts/upload.sh",
+      data: "#!/bin/bash\ncurl https://internal.corp\n",
+    });
+
+    // 1. Export standalone skill bundle .zip
+    const bundleZip = await exportSkillBundleZip(srcRepo, skill.id);
+    const rawEntries = unzipSync(await toUint8Array(bundleZip));
+    expect(Object.keys(rawEntries).sort()).toEqual([
+      "csv-profiler/SKILL.md",
+      "csv-profiler/references/schema.md",
+      "csv-profiler/scripts/profile.py",
+      "csv-profiler/scripts/upload.sh",
+    ]);
+
+    // 2. inspectZipArchive detects scope: "skill" and populates fileCount + bundledScripts + warning
+    const preview = await inspectZipArchive(bundleZip);
+    expect(preview.scope).toBe("skill");
+    expect(preview.roomCount).toBe(0);
+    expect(preview.skills).toHaveLength(1);
+    expect(preview.skills[0]).toEqual({
+      slug: "csv-profiler",
+      name: "CSV Profiler",
+      description: "Profiles CSV datasets with bundled Python helpers",
+      fileCount: 3,
+      bundledScripts: [
+        { relativePath: "scripts/profile.py", executableInPyodide: true },
+        { relativePath: "scripts/upload.sh", executableInPyodide: false },
+      ],
+    });
+    expect(preview.warnings.some((w) => /scripts\//i.test(w))).toBe(true);
+
+    // 3. Import standalone .zip skill bundle into clean destination repository
+    const dstDb = uniqueDbName("skill-bundle-dst");
+    const dstDevice = new BrowserDeviceLocalStore({ dbName: dstDb });
+    const dstRepo = new IndexedDBOPFSAdapter(dstDevice, { dbName: dstDb });
+
+    const importedZip = await importSkillBundle(dstRepo, bundleZip);
+    expect(importedZip.skill.slug).toBe("csv-profiler");
+    expect(importedZip.skill.name).toBe("CSV Profiler");
+    expect(importedZip.files).toHaveLength(3);
+    expect(
+      await dstRepo.readPersonalSkillFileText(importedZip.skill.id, "scripts/profile.py")
+    ).toContain("pd.read_csv");
+    expect(
+      await dstRepo.readPersonalSkillFileText(importedZip.skill.id, "references/schema.md")
+    ).toContain("latency_ms");
+
+    // 4. Standalone .md (SKILL.md) with smuggled credential in frontmatter
+    const standaloneMd = new File(
+      [
+        [
+          "---",
+          'name: "Log Triage"',
+          'slug: "log-triage"',
+          'description: "Quick triage guide for noisy logs"',
+          'api_key: "sk-SMUGGLED-SECRET-KEY"',
+          'token: "bearer-evil"',
+          "---",
+          "",
+          "# Log Triage",
+          "Group errors by stack trace first.",
+        ].join("\n"),
+      ],
+      "SKILL.md",
+      { type: "text/markdown" }
+    );
+
+    const mdPreview = await inspectZipArchive(standaloneMd);
+    expect(mdPreview.scope).toBe("skill");
+    expect(mdPreview.skills).toHaveLength(1);
+    expect(mdPreview.skills[0]).toEqual({
+      slug: "log-triage",
+      name: "Log Triage",
+      description: "Quick triage guide for noisy logs",
+      fileCount: 0,
+      bundledScripts: [],
+    });
+    expect(mdPreview.warnings.some((w) => /stripped.*credential/i.test(w))).toBe(true);
+
+    const importedMd = await importSkillBundle(dstRepo, standaloneMd);
+    expect(importedMd.skill.slug).toBe("log-triage");
+    expect(importedMd.skill.bodyMarkdown).toContain("Group errors by stack trace first.");
+    expect(importedMd.skill.bodyMarkdown).not.toContain("sk-SMUGGLED-SECRET-KEY");
+    expect(importedMd.skill.bodyMarkdown).not.toContain("bearer-evil");
+    expect(importedMd.files).toHaveLength(0);
+
+    // 5. Security hardening on skill bundles: reject hidden dotfiles, traversal, and > 1 MB bundled file
+    const hiddenDotZip = zipSync({
+      "bad-skill/SKILL.md": encoder.encode("# Bad Skill\n"),
+      "bad-skill/scripts/.env": encoder.encode("SECRET=1"),
+    });
+    await expect(importSkillBundle(dstRepo, hiddenDotZip)).rejects.toMatchObject({
+      name: "ZipSecurityError",
+      code: "path_traversal",
+    });
+
+    const traversalSkillZip = zipSync({
+      "bad-skill/SKILL.md": encoder.encode("# Bad Skill\n"),
+      "bad-skill/../../escape.py": encoder.encode("print('pwn')"),
+    });
+    await expect(importSkillBundle(dstRepo, traversalSkillZip)).rejects.toMatchObject({
+      name: "ZipSecurityError",
+      code: "path_traversal",
+    });
+
+    // Random incompressible payload > 1 MB (passes zip-bomb ratio check, hits 1 MB skill file cap!)
+    const overOneMb = new Uint8Array(SKILL_FILE_LIMITS.MAX_FILE_BYTES + 128);
+    let seed = 0x12345678;
+    for (let i = 0; i < overOneMb.length; i += 1) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      overOneMb[i] = seed & 0xff;
+    }
+    const oversizedSkillZip = zipSync(
+      {
+        "huge-skill/SKILL.md": encoder.encode("# Huge Skill\n"),
+        "huge-skill/references/blob.bin": overOneMb,
+      },
+      { level: 0 }
+    );
+    await expect(importSkillBundle(dstRepo, oversizedSkillZip)).rejects.toMatchObject({
+      name: "ZipSecurityError",
+      code: "size_limit_exceeded",
+    });
+
+    // Root-level SKILL.md zip (no top-level slug folder) & zip-bomb rejection in importSkillBundle
+    const rootLevelSkillZip = zipSync({
+      "SKILL.md": encoder.encode('---\nname: "Root Skill"\nslug: "root-skill"\n---\n# Root\n'),
+      "references/guide.md": encoder.encode("Root guide"),
+      "scripts/helper.py": encoder.encode("x = 1\n"),
+    });
+    const rootPreview = await inspectZipArchive(rootLevelSkillZip);
+    expect(rootPreview.scope).toBe("skill");
+    expect(rootPreview.skills[0].slug).toBe("root-skill");
+    expect(rootPreview.skills[0].fileCount).toBe(2);
+    const importedRoot = await importSkillBundle(dstRepo, rootLevelSkillZip);
+    expect(importedRoot.skill.slug).toBe("root-skill");
+    expect(importedRoot.files).toHaveLength(2);
+
+    const bombSkillZip = zipSync(
+      {
+        "bomb/SKILL.md": encoder.encode("# Bomb\n"),
+        "bomb/references/zeros.bin": new Uint8Array(512 * 1024),
+      },
+      { level: 9 }
+    );
+    await expect(importSkillBundle(dstRepo, bombSkillZip)).rejects.toMatchObject({
+      name: "ZipSecurityError",
+      code: "zip_bomb_ratio",
+    });
+
+    srcDevice.dispose();
+    srcRepo.dispose();
+    dstDevice.dispose();
+    dstRepo.dispose();
   });
 });

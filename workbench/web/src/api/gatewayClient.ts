@@ -57,6 +57,104 @@ function encodeDocumentPath(externalDocId: string): string {
   return segments.map((s) => encodeURIComponent(s)).join("/");
 }
 
+const VALID_SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ALLOWED_SKILL_FILE_ROOTS = new Set(["references", "templates", "scripts"]);
+
+function encodeCatalogSkillPath(
+  slug: string,
+  relativePath: string
+): { encodedSlug: string; encodedPath: string } {
+  const cleanSlug = typeof slug === "string" ? slug.trim() : "";
+  if (!VALID_SKILL_SLUG_RE.test(cleanSlug)) {
+    throw new GatewayHttpError(400, `Invalid skill slug '${String(slug)}'.`, "invalid_skill_path");
+  }
+  if (
+    typeof relativePath !== "string" ||
+    relativePath.length === 0 ||
+    /[\x00-\x1f\x7f]/.test(relativePath) ||
+    relativePath.includes("\\") ||
+    relativePath.startsWith("/") ||
+    relativePath.endsWith("/") ||
+    /^[A-Za-z]:/.test(relativePath)
+  ) {
+    throw new GatewayHttpError(
+      400,
+      `Invalid skill relative path '${String(relativePath)}'.`,
+      "invalid_skill_path"
+    );
+  }
+  const segments = relativePath.split("/");
+  for (const seg of segments) {
+    if (!seg || seg.trim().length === 0 || seg === "." || seg === ".." || seg.startsWith(".")) {
+      throw new GatewayHttpError(
+        400,
+        `Invalid skill relative path segment in '${relativePath}'.`,
+        "invalid_skill_path"
+      );
+    }
+  }
+  const isSkillMd = segments.length === 1 && segments[0] === "SKILL.md";
+  const isAllowedBundleFile = segments.length >= 2 && ALLOWED_SKILL_FILE_ROOTS.has(segments[0]);
+  if (!isSkillMd && !isAllowedBundleFile) {
+    throw new GatewayHttpError(
+      400,
+      `Skill file path '${relativePath}' must be 'SKILL.md' or under references/, templates/, or scripts/.`,
+      "invalid_skill_path"
+    );
+  }
+  return {
+    encodedSlug: encodeURIComponent(cleanSlug),
+    encodedPath: segments.map((s) => encodeURIComponent(s)).join("/"),
+  };
+}
+
+const CONTEXT_LENGTH_PATTERNS: readonly RegExp[] = [
+  /context_length_exceeded/i,
+  /maximum context length/i,
+  /too many tokens/i,
+  /exceeds the maximum context/i,
+  /prompt is too long/i,
+  /exceeds?\s+(?:the\s+)?(?:model(?:'s)?\s+)?(?:max(?:imum)?\s+)?(?:context|token)\s*(?:length|window|limit)/i,
+  /max_model_len/i,
+  /input\s+(?:length|tokens?).*exceed/i,
+];
+
+function parseRetryAfterSeconds(headerValue: string | null): number | undefined {
+  if (!headerValue) {
+    return undefined;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.ceil(parsed);
+    }
+    return undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const deltaSeconds = Math.ceil((dateMs - Date.now()) / 1000);
+    return Math.max(0, deltaSeconds);
+  }
+  return undefined;
+}
+
+function isContextLengthOverflow(
+  status: number,
+  detail: string,
+  code?: string,
+  extraText?: string
+): boolean {
+  if (status !== 400) {
+    return false;
+  }
+  const haystack = [code, detail, extraText].filter(Boolean).join(" ");
+  return CONTEXT_LENGTH_PATTERNS.some((pattern) => pattern.test(haystack));
+}
+
 function parseSseBlock(block: string): SseEvent | null {
   const lines = block.split(/\r?\n/);
   let eventName = "message";
@@ -220,10 +318,12 @@ export class GatewayClient implements GatewayClientInterface {
   private async throwResponseError(response: Response, isLlm: boolean): Promise<never> {
     let detail = response.statusText || `HTTP ${response.status}`;
     let code: string | undefined;
+    let extraErrorText: string | undefined;
 
     try {
       const text = await response.text();
       if (text) {
+        extraErrorText = text.slice(0, 600);
         try {
           const parsed = JSON.parse(text) as Record<string, unknown>;
           if (typeof parsed.detail === "string" && parsed.detail) {
@@ -237,6 +337,8 @@ export class GatewayClient implements GatewayClientInterface {
             detail = String(errObj.message);
             if (typeof errObj.code === "string") {
               code = errObj.code;
+            } else if (typeof errObj.type === "string") {
+              code = errObj.type;
             }
           } else if (typeof parsed.message === "string" && parsed.message) {
             detail = parsed.message;
@@ -257,7 +359,33 @@ export class GatewayClient implements GatewayClientInterface {
     if (isLlm && (response.status === 401 || response.status === 403)) {
       throw new TokenExpiredError(detail, response.status);
     }
-    throw new GatewayHttpError(response.status, detail, code);
+
+    const retryAfterHeader =
+      response.headers && typeof response.headers.get === "function"
+        ? response.headers.get("retry-after")
+        : null;
+    const retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader);
+    const isContextLengthError = isContextLengthOverflow(
+      response.status,
+      detail,
+      code,
+      extraErrorText
+    );
+
+    const errOpts: { retryAfterSeconds?: number; isContextLengthError?: boolean } = {};
+    if (retryAfterSeconds !== undefined) {
+      errOpts.retryAfterSeconds = retryAfterSeconds;
+    }
+    if (isContextLengthError) {
+      errOpts.isContextLengthError = true;
+    }
+
+    throw new GatewayHttpError(
+      response.status,
+      detail,
+      code,
+      Object.keys(errOpts).length > 0 ? errOpts : undefined
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -275,6 +403,35 @@ export class GatewayClient implements GatewayClientInterface {
       await this.throwResponseError(response, false);
     }
     return (await response.json()) as GatewayCatalogResponse;
+  }
+
+  async getCatalogSkillFile(
+    slug: string,
+    relativePath: string,
+    signal?: AbortSignal
+  ): Promise<{ text: string; contentType: string; bytes: Uint8Array }> {
+    const { encodedSlug, encodedPath } = encodeCatalogSkillPath(slug, relativePath);
+    const headers = await this.baseHeaders({
+      Accept: "text/plain, text/markdown, application/octet-stream, */*",
+    });
+    const response = await fetch(this.url(`/gw/catalog/skills/${encodedSlug}/${encodedPath}`), {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwResponseError(response, false);
+    }
+
+    let bytes: Uint8Array;
+    if (typeof response.arrayBuffer === "function") {
+      bytes = new Uint8Array(await response.arrayBuffer());
+    } else {
+      bytes = new TextEncoder().encode(await response.text());
+    }
+    const text = new TextDecoder("utf-8").decode(bytes);
+    const contentType = response.headers.get("content-type") || "application/octet-stream";
+    return { text, contentType, bytes };
   }
 
   async getSearchCapabilities(signal?: AbortSignal): Promise<SearchCapabilitiesResponse> {
