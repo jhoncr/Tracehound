@@ -1,13 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { reconcileStaleApprovals, runAgentTurn } from "../agent/agentLoop";
+import {
+  createThinkTagStreamParser,
+  reconcileStaleApprovals,
+  runAgentTurn,
+} from "../agent/agentLoop";
 import { MAX_TOOL_OUTPUT_BYTES, truncateToolOutput } from "../agent/tools";
 import {
+  GatewayHttpError,
   TokenExpiredError,
   type Artifact,
   type ArtifactVersion,
   type Chat,
   type DeviceLocalStore,
   type DiscoveredModel,
+  type ExecRequest,
   type ExecutionProvider,
   type GatewayCatalogResponse,
   type GatewayClientInterface,
@@ -15,6 +21,7 @@ import {
   type PendingApproval,
   type PersonalMcpServer,
   type PersonalSkill,
+  type PersonalSkillFile,
   type PinnedDoc,
   type Room,
   type RoomSearchManagerInterface,
@@ -33,6 +40,7 @@ function createInMemoryRepo(initialRoom: Room, initialChat: Chat) {
   const artifactVersions = new Map<string, ArtifactVersion[]>();
   const pinnedDocs = new Map<string, PinnedDoc[]>();
   const personalSkills: PersonalSkill[] = [];
+  const personalSkillFiles = new Map<string, Array<{ meta: PersonalSkillFile; text: string }>>();
   const personalMcpServers: PersonalMcpServer[] = [];
   let seqCounter = 1;
   let idCounter = 1;
@@ -198,6 +206,51 @@ function createInMemoryRepo(initialRoom: Room, initialChat: Chat) {
       return created;
     },
     deletePersonalSkill: async () => {},
+    listPersonalSkillFiles: async (skillId: string) =>
+      (personalSkillFiles.get(skillId) ?? []).map((entry) => ({ ...entry.meta })),
+    savePersonalSkillFile: async (input) => {
+      const text =
+        typeof input.data === "string"
+          ? input.data
+          : input.data instanceof Blob
+            ? await input.data.text()
+            : new TextDecoder().decode(
+                input.data instanceof ArrayBuffer ? new Uint8Array(input.data) : input.data
+              );
+      const sizeBytes = new TextEncoder().encode(text).byteLength;
+      const meta: PersonalSkillFile = {
+        id: `psf-${idCounter++}`,
+        skillId: input.skillId,
+        relativePath: input.relativePath,
+        mimeType: input.mimeType ?? "text/plain",
+        sha256: `sha-${sizeBytes}`,
+        sizeBytes,
+        executableInPyodide:
+          input.relativePath.startsWith("scripts/") && input.relativePath.toLowerCase().endsWith(".py"),
+        updatedAt: new Date().toISOString(),
+      };
+      const list = personalSkillFiles.get(input.skillId) ?? [];
+      const existingIdx = list.findIndex((f) => f.meta.relativePath === input.relativePath);
+      if (existingIdx >= 0) {
+        list[existingIdx] = { meta, text };
+      } else {
+        list.push({ meta, text });
+      }
+      personalSkillFiles.set(input.skillId, list);
+      return meta;
+    },
+    readPersonalSkillFileText: async (skillId: string, relativePath: string) => {
+      const entry = (personalSkillFiles.get(skillId) ?? []).find(
+        (f) => f.meta.relativePath === relativePath
+      );
+      return entry ? entry.text : null;
+    },
+    readPersonalSkillFileBlob: async (skillId: string, relativePath: string) => {
+      const entry = (personalSkillFiles.get(skillId) ?? []).find(
+        (f) => f.meta.relativePath === relativePath
+      );
+      return entry ? new Blob([entry.text], { type: entry.meta.mimeType }) : null;
+    },
     listPersonalMcpServers: async () => [...personalMcpServers],
     savePersonalMcpServer: async (s) => {
       const created: PersonalMcpServer = {
@@ -1187,5 +1240,617 @@ describe("Multi-turn client-side agentLoop", () => {
     expect(await repo.readArtifactText(v1.artifact.id)).toContain("# Report v2");
     expect(searchManager.indexArtifact).toHaveBeenCalledTimes(1);
     expect(result.assistantMessage.content).toBe("Updated report.md to v2.");
+  });
+
+  it("gates vLLM stream_options behind supportsStreamUsage and incorporates usage.prompt_tokens into ContextBudgetSnapshot", async () => {
+    const { repo } = createInMemoryRepo(baseRoom, baseChat);
+    const searchManager: RoomSearchManagerInterface = {
+      indexArtifact: vi.fn(),
+      removeArtifact: vi.fn(),
+      rebuildRoomIndex: vi.fn(),
+      searchRoom: vi.fn(async () => []),
+      tokenizeCodeAndLog: vi.fn(() => []),
+    };
+    const executor: ExecutionProvider = {
+      id: "pyodide",
+      supportedLanguages: ["python"],
+      execute: vi.fn(),
+      resetSession: vi.fn(),
+    };
+
+    const capturedBodies: Record<string, unknown>[] = [];
+    const gateway: GatewayClientInterface = {
+      getCatalog: vi.fn(),
+      getSearchCapabilities: vi.fn(),
+      searchQuery: vi.fn(),
+      getDocumentContext: vi.fn(),
+      streamSearchAnswer: vi.fn(),
+      submitSearchFeedback: vi.fn(),
+      listLlmModels: vi.fn(),
+      mcpRequest: vi.fn(),
+      streamChatCompletion: vi.fn(async (body, onEvent) => {
+        capturedBodies.push(body);
+        onEvent({ choices: [{ delta: { content: "Answer" } }] });
+        if (body.stream_options) {
+          // vLLM emits a final usage-only chunk with choices: []
+          onEvent({
+            choices: [],
+            usage: { prompt_tokens: 12345, completion_tokens: 42, total_tokens: 12387 },
+          });
+        }
+      }),
+    };
+
+    // 1. Default / supportsStreamUsage: false -> stream_options MUST be omitted
+    await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Hello without stream_options",
+      model: { ...toolModel, supportsStreamUsage: false },
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+    expect(capturedBodies[0].stream_options).toBeUndefined();
+
+    // 2. supportsStreamUsage: true -> includes stream_options and updates budget with actual prompt_tokens
+    const budgetSnapshots: number[] = [];
+    const res = await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Hello with stream_options",
+      model: { ...toolModel, supportsStreamUsage: true },
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+      onBudgetUpdate: (b) => budgetSnapshots.push(b.usedTokens),
+    });
+    expect(capturedBodies[1].stream_options).toEqual({ include_usage: true });
+    expect(res.budget.usedTokens).toBe(12345);
+    expect(budgetSnapshots).toContain(12345);
+  });
+
+  it("normalizes incremental <think>...</think> blocks split across SSE chunks alongside delta.reasoning_content", async () => {
+    // Unit-check the parser directly for tricky partial boundaries
+    const parser = createThinkTagStreamParser();
+    const p1 = parser.push("Prefix <th");
+    const p2 = parser.push("ink>hidden step 1");
+    const p3 = parser.push(" and x < 5</th");
+    const p4 = parser.push("ink>Visible answer");
+    const p5 = parser.flush();
+    expect(p1.contentDelta + p2.contentDelta + p3.contentDelta + p4.contentDelta + p5.contentDelta).toBe(
+      "Prefix Visible answer"
+    );
+    expect(
+      p1.reasoningDelta + p2.reasoningDelta + p3.reasoningDelta + p4.reasoningDelta + p5.reasoningDelta
+    ).toBe("hidden step 1 and x < 5");
+
+    // End-to-end inside runAgentTurn
+    const { repo } = createInMemoryRepo(baseRoom, baseChat);
+    const searchManager: RoomSearchManagerInterface = {
+      indexArtifact: vi.fn(),
+      removeArtifact: vi.fn(),
+      rebuildRoomIndex: vi.fn(),
+      searchRoom: vi.fn(async () => []),
+      tokenizeCodeAndLog: vi.fn(() => []),
+    };
+    const executor: ExecutionProvider = {
+      id: "pyodide",
+      supportedLanguages: ["python"],
+      execute: vi.fn(),
+      resetSession: vi.fn(),
+    };
+    const gateway: GatewayClientInterface = {
+      getCatalog: vi.fn(),
+      getSearchCapabilities: vi.fn(),
+      searchQuery: vi.fn(),
+      getDocumentContext: vi.fn(),
+      streamSearchAnswer: vi.fn(),
+      submitSearchFeedback: vi.fn(),
+      listLlmModels: vi.fn(),
+      mcpRequest: vi.fn(),
+      streamChatCompletion: vi.fn(async (_body, onEvent) => {
+        onEvent({ choices: [{ delta: { reasoning: "Native reasoning. " } }] });
+        onEvent({ choices: [{ delta: { content: "<thi" } }] });
+        onEvent({ choices: [{ delta: { content: "nk>Deep check on p99</th" } }] });
+        onEvent({ choices: [{ delta: { content: "ink>Final visible response with 2 < 3." } }] });
+      }),
+    };
+
+    const res = await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Analyze latency",
+      model: toolModel,
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+
+    expect(res.assistantMessage.content).toBe("Final visible response with 2 < 3.");
+    expect(res.assistantMessage.content).not.toContain("<think>");
+    expect(res.assistantMessage.content).not.toContain("</think>");
+    expect(res.assistantMessage.reasoningContent).toBe("Native reasoning. Deep check on p99");
+  });
+
+  it("self-corrects malformed delta.tool_calls JSON by returning a structured JSON tool error without crashing", async () => {
+    const { repo } = createInMemoryRepo(baseRoom, baseChat);
+    const searchRoomSpy = vi.fn(async () => []);
+    const searchManager: RoomSearchManagerInterface = {
+      indexArtifact: vi.fn(),
+      removeArtifact: vi.fn(),
+      rebuildRoomIndex: vi.fn(),
+      searchRoom: searchRoomSpy,
+      tokenizeCodeAndLog: vi.fn(() => []),
+    };
+    const executor: ExecutionProvider = {
+      id: "pyodide",
+      supportedLanguages: ["python"],
+      execute: vi.fn(),
+      resetSession: vi.fn(),
+    };
+
+    let turn = 0;
+    let observedErrorPayload: Record<string, unknown> | null = null;
+    const gateway: GatewayClientInterface = {
+      getCatalog: vi.fn(),
+      getSearchCapabilities: vi.fn(),
+      searchQuery: vi.fn(),
+      getDocumentContext: vi.fn(),
+      streamSearchAnswer: vi.fn(),
+      submitSearchFeedback: vi.fn(),
+      listLlmModels: vi.fn(),
+      mcpRequest: vi.fn(),
+      streamChatCompletion: vi.fn(async (body, onEvent) => {
+        turn++;
+        if (turn === 1) {
+          // Malformed truncated JSON arguments streamed in chunks
+          onEvent({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call-bad-json",
+                      type: "function",
+                      function: { name: "search_room_artifacts", arguments: '{"query": "timeout' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        } else if (turn === 2) {
+          const msgs = body.messages as Array<{ role: string; content: string }>;
+          const toolErrMsg = msgs.find((m) => m.role === "tool");
+          expect(toolErrMsg).toBeDefined();
+          observedErrorPayload = JSON.parse(toolErrMsg!.content) as Record<string, unknown>;
+          // LLM self-corrects with valid JSON on next step
+          onEvent({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call-fixed-json",
+                      type: "function",
+                      function: { name: "search_room_artifacts", arguments: '{"query":"timeout"}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        } else {
+          onEvent({ choices: [{ delta: { content: "Recovered cleanly after fixing JSON." } }] });
+        }
+      }),
+    };
+
+    const result = await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Search room for timeout",
+      model: toolModel,
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+
+    expect(observedErrorPayload).not.toBeNull();
+    expect(String(observedErrorPayload!.error)).toMatch(/Malformed JSON arguments/i);
+    expect(observedErrorPayload!.raw_arguments).toBe('{"query": "timeout');
+    expect(searchRoomSpy).toHaveBeenCalledTimes(1); // Only the valid self-corrected call ran!
+    expect(result.assistantMessage.toolCalls[0].status).toBe("error");
+    expect(result.assistantMessage.toolCalls[1].status).toBe("completed");
+    expect(result.assistantMessage.content).toBe("Recovered cleanly after fixing JSON.");
+  });
+
+  it("supports deterministic /skill-name triggers (both tool-calling and RAG-only), read_skill_file (auto-approved + traversal-blocked), and mounts skill scripts/*.py into run_python", async () => {
+    const roomNoPreEnabledSkills: Room = {
+      ...baseRoom,
+      enabledSkillIds: [], // NOT pre-enabled in room settings!
+      autoRunPython: true,
+    };
+    const { repo } = createInMemoryRepo(roomNoPreEnabledSkills, baseChat);
+
+    // Add a personal skill with both a .py script and an unsupported .sh script
+    const personalSkill = await repo.savePersonalSkill({
+      slug: "log-helper",
+      name: "Personal Log Helper",
+      description: "Parses app logs",
+      bodyMarkdown: "# Personal Log Helper\nUse parse_logs.py.",
+    });
+    await repo.savePersonalSkillFile!({
+      skillId: personalSkill.id,
+      relativePath: "scripts/parse_logs.py",
+      mimeType: "text/x-python",
+      data: "def parse(): return 'ok'\n",
+    });
+    await repo.savePersonalSkillFile!({
+      skillId: personalSkill.id,
+      relativePath: "scripts/not_allowed.sh",
+      mimeType: "application/x-sh",
+      data: "#!/bin/sh\necho nope\n",
+    });
+
+    const catalogWithBundles: GatewayCatalogResponse = {
+      ...baseCatalog,
+      skills: [
+        ...baseCatalog.skills,
+        {
+          slug: "data-analysis-python",
+          name: "Python CSV Analysis",
+          description: "CSV analysis workflow",
+          tags: ["python"],
+          body_markdown: "", // empty -> must lazily fetch SKILL.md!
+          files: [
+            {
+              relative_path: "references/checklist.md",
+              size_bytes: 64,
+              mime_type: "text/markdown",
+              executable_in_pyodide: false,
+            },
+            {
+              relative_path: "scripts/summarize_csv.py",
+              size_bytes: 120,
+              mime_type: "text/x-python",
+              executable_in_pyodide: true,
+            },
+            {
+              relative_path: "scripts/shell_tool.sh",
+              size_bytes: 40,
+              mime_type: "application/x-sh",
+              executable_in_pyodide: false,
+            },
+          ],
+        },
+      ],
+    };
+
+    const capturedExecReqs: ExecRequest[] = [];
+    const capturedSystemPrompts: string[] = [];
+    let toolApprovalCalled = false;
+    let turn = 0;
+
+    const gateway: GatewayClientInterface = {
+      getCatalog: vi.fn(),
+      getCatalogSkillFile: vi.fn(async (slug: string, relPath: string) => {
+        if (slug === "data-analysis-python" && relPath === "SKILL.md") {
+          const text = "# Lazy CSV Analysis Instructions\nRead checklist and run summarize_csv.py.";
+          return { text, contentType: "text/markdown", bytes: new TextEncoder().encode(text) };
+        }
+        if (slug === "data-analysis-python" && relPath === "references/checklist.md") {
+          const text = "CHECKLIST: Verify p50, p95, p99 units.";
+          return { text, contentType: "text/markdown", bytes: new TextEncoder().encode(text) };
+        }
+        if (slug === "data-analysis-python" && relPath === "scripts/summarize_csv.py") {
+          const text = "def summarize_csv(path): return {'rows': 2}\n";
+          return { text, contentType: "text/x-python", bytes: new TextEncoder().encode(text) };
+        }
+        throw new Error(`Unexpected fetch: ${slug}/${relPath}`);
+      }),
+      getSearchCapabilities: vi.fn(),
+      searchQuery: vi.fn(),
+      getDocumentContext: vi.fn(),
+      streamSearchAnswer: vi.fn(),
+      submitSearchFeedback: vi.fn(),
+      listLlmModels: vi.fn(),
+      mcpRequest: vi.fn(),
+      streamChatCompletion: vi.fn(async (body, onEvent) => {
+        turn++;
+        const msgs = body.messages as Array<{ role: string; content: string }>;
+        if (turn === 1) {
+          capturedSystemPrompts.push(msgs[0].content);
+          onEvent({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call-load-personal",
+                      type: "function",
+                      function: { name: "load_skill", arguments: '{"slug":"log-helper"}' },
+                    },
+                    {
+                      index: 1,
+                      id: "call-read-ref",
+                      type: "function",
+                      function: {
+                        name: "read_skill_file",
+                        arguments: '{"slug":"data-analysis-python","relative_path":"references/checklist.md"}',
+                      },
+                    },
+                    {
+                      index: 2,
+                      id: "call-read-traversal",
+                      type: "function",
+                      function: {
+                        name: "read_skill_file",
+                        arguments: '{"slug":"data-analysis-python","relative_path":"references/../../etc/passwd"}',
+                      },
+                    },
+                    {
+                      index: 3,
+                      id: "call-py",
+                      type: "function",
+                      function: { name: "run_python", arguments: '{"code":"print(1)"}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        } else {
+          // Verify tool outputs in messages
+          const loadMsg = msgs.find((m) => m.role === "tool" && m.content.includes("Personal Log Helper"));
+          expect(loadMsg?.content).toContain("/workspace/skills/log-helper/scripts/parse_logs.py");
+          expect(loadMsg?.content).toContain("UNSUPPORTED in v1 Pyodide");
+
+          const refMsg = msgs.find((m) => m.role === "tool" && m.content.includes("CHECKLIST: Verify p50"));
+          expect(refMsg).toBeDefined();
+
+          const traversalMsg = msgs.find((m) => m.role === "tool" && /traversal/i.test(m.content));
+          expect(traversalMsg).toBeDefined();
+
+          onEvent({ choices: [{ delta: { content: "All skill scripts and references worked." } }] });
+        }
+      }),
+    };
+
+    const searchManager: RoomSearchManagerInterface = {
+      indexArtifact: vi.fn(),
+      removeArtifact: vi.fn(),
+      rebuildRoomIndex: vi.fn(),
+      searchRoom: vi.fn(async () => []),
+      tokenizeCodeAndLog: vi.fn(() => []),
+    };
+    const executor: ExecutionProvider = {
+      id: "pyodide",
+      supportedLanguages: ["python"],
+      resetSession: vi.fn(),
+      execute: vi.fn(async (req) => {
+        capturedExecReqs.push(req);
+        return { exitCode: 0, stdout: "1\n", stderr: "", outputFiles: [], durationMs: 5 };
+      }),
+    };
+
+    // 1. Tool-calling mode with `/data-analysis-python`
+    const toolResult = await runAgentTurn({
+      room: roomNoPreEnabledSkills,
+      chat: baseChat,
+      userPrompt: "/data-analysis-python analyze /workspace/inputs/a.csv",
+      model: toolModel,
+      catalog: catalogWithBundles,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+      onApprovalRequested: async () => {
+        toolApprovalCalled = true;
+        return "approved";
+      },
+    });
+
+    expect(toolApprovalCalled).toBe(false); // load_skill & read_skill_file are strictly auto-approved!
+    expect(toolResult.triggeredSkillSlugs).toEqual(["data-analysis-python"]);
+    expect(capturedSystemPrompts[0]).toContain("Lazy CSV Analysis Instructions");
+    expect(capturedSystemPrompts[0]).toContain("/workspace/skills/data-analysis-python/scripts/summarize_csv.py");
+    expect(capturedSystemPrompts[0]).toContain("UNSUPPORTED in v1 Pyodide");
+
+    // Verify run_python mounted BOTH the /skill-name triggered org skill .py AND load_skill personal skill .py,
+    // and excluded both .sh scripts!
+    expect(capturedExecReqs).toHaveLength(1);
+    const mountedScripts = (capturedExecReqs[0].skillScripts ?? []).map(
+      (s) => `${s.slug}/${s.relativePath}`
+    );
+    expect(mountedScripts.sort()).toEqual([
+      "data-analysis-python/scripts/summarize_csv.py",
+      "log-helper/scripts/parse_logs.py",
+    ]);
+
+    // 2. RAG-only mode (`supportsTools: false`) with `/data-analysis-python`
+    let ragSystemPrompt = "";
+    const ragGateway: GatewayClientInterface = {
+      ...gateway,
+      streamChatCompletion: vi.fn(async (body, onEvent) => {
+        expect(body.tools).toBeUndefined();
+        ragSystemPrompt = (body.messages as Array<{ role: string; content: string }>)[0].content;
+        onEvent({ choices: [{ delta: { content: "RAG-only skill response." } }] });
+      }),
+    };
+
+    const ragResult = await runAgentTurn({
+      room: roomNoPreEnabledSkills,
+      chat: baseChat,
+      userPrompt: "Please run /data-analysis-python on this report",
+      model: { ...toolModel, supportsTools: false },
+      catalog: catalogWithBundles,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway: ragGateway,
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+
+    expect(ragResult.assistantMessage.ragOnlyMode).toBe(true);
+    expect(ragResult.triggeredSkillSlugs).toEqual(["data-analysis-python"]);
+    expect(ragSystemPrompt).toContain("Lazy CSV Analysis Instructions");
+  });
+
+  it("classifies 401 TokenExpiredError, 429 rate_limited (with Retry-After), and 400 context_length errors cleanly, and supports Edit & Regenerate (skipAppendUserMessage)", async () => {
+    const { repo, messages } = createInMemoryRepo(baseRoom, baseChat);
+    const searchManager: RoomSearchManagerInterface = {
+      indexArtifact: vi.fn(),
+      removeArtifact: vi.fn(),
+      rebuildRoomIndex: vi.fn(),
+      searchRoom: vi.fn(async () => []),
+      tokenizeCodeAndLog: vi.fn(() => []),
+    };
+    const executor: ExecutionProvider = {
+      id: "pyodide",
+      supportedLanguages: ["python"],
+      execute: vi.fn(),
+      resetSession: vi.fn(),
+    };
+
+    const baseGateway: GatewayClientInterface = {
+      getCatalog: vi.fn(),
+      getSearchCapabilities: vi.fn(),
+      searchQuery: vi.fn(),
+      getDocumentContext: vi.fn(),
+      streamSearchAnswer: vi.fn(),
+      submitSearchFeedback: vi.fn(),
+      listLlmModels: vi.fn(),
+      mcpRequest: vi.fn(),
+      streamChatCompletion: vi.fn(),
+    };
+
+    // 1. 429 Rate limited with retryAfterSeconds
+    const rateLimitedResult = await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Run query",
+      model: toolModel,
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway: {
+        ...baseGateway,
+        streamChatCompletion: vi.fn(async () => {
+          throw new GatewayHttpError(429, "Too many requests", "rate_limit_exceeded", {
+            retryAfterSeconds: 30,
+          });
+        }),
+      },
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+    expect(rateLimitedResult.pausedReason).toBe("error");
+    expect(rateLimitedResult.errorKind).toBe("rate_limited");
+    expect(rateLimitedResult.retryAfterSeconds).toBe(30);
+    expect(rateLimitedResult.errorMessage).toContain("30s");
+
+    // 2. 400 Context-length overflow
+    const ctxOverflowResult = await runAgentTurn({
+      room: baseRoom,
+      chat: baseChat,
+      userPrompt: "Huge prompt",
+      model: toolModel,
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway: {
+        ...baseGateway,
+        streamChatCompletion: vi.fn(async () => {
+          throw new GatewayHttpError(
+            400,
+            "This model's maximum context length is 32768 tokens",
+            "context_length_exceeded",
+            { isContextLengthError: true }
+          );
+        }),
+      },
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+    expect(ctxOverflowResult.pausedReason).toBe("error");
+    expect(ctxOverflowResult.errorKind).toBe("context_length");
+    expect(ctxOverflowResult.errorMessage).toContain("Context window exceeded");
+
+    // 3. Edit & Regenerate (`skipAppendUserMessage: true`) does NOT duplicate persisted user message
+    const regenChat = await repo.createChat(baseRoom.id, "Edit Regen Chat");
+    await repo.appendMessage({
+      chatId: regenChat.id,
+      role: "user",
+      content: "Edited user prompt",
+      citations: [],
+      toolCalls: [],
+      attachedArtifactIds: [],
+      producedArtifactIds: [],
+    });
+
+    const regenResult = await runAgentTurn({
+      room: baseRoom,
+      chat: regenChat,
+      userPrompt: "Edited user prompt",
+      skipAppendUserMessage: true,
+      model: toolModel,
+      catalog: baseCatalog,
+      searchCapabilities: disabledSearchCaps,
+      repo,
+      deviceStore: makeDeviceStore(),
+      gateway: {
+        ...baseGateway,
+        streamChatCompletion: vi.fn(async (body, onEvent) => {
+          const userMsgs = (body.messages as Array<{ role: string; content: string }>).filter(
+            (m) => m.role === "user"
+          );
+          expect(userMsgs).toHaveLength(1);
+          expect(userMsgs[0].content).toBe("Edited user prompt");
+          onEvent({ choices: [{ delta: { content: "Regenerated answer." } }] });
+        }),
+      },
+      searchManager,
+      executor,
+      attachedArtifactIds: [],
+    });
+
+    const persistedChatMsgs = messages.get(regenChat.id) ?? [];
+    expect(persistedChatMsgs.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(persistedChatMsgs.filter((m) => m.role === "assistant")).toHaveLength(1);
+    expect(regenResult.assistantMessage.content).toBe("Regenerated answer.");
   });
 });

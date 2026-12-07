@@ -9,8 +9,11 @@ import {
   PyodideIframeExecutor,
   buildPyodideSandboxCsp,
   buildPyodideSandboxSrcDoc,
+  buildPyodideWorkerSource,
   inferMimeTypeFromFilename,
   sanitizeWorkspaceFilename,
+  validateSkillScriptRelativePath,
+  validateSkillSlug,
 } from "../security/pyodideSandboxHost";
 import type { ExecOutputChunk } from "../types/contracts";
 
@@ -45,6 +48,176 @@ describe("pyodide-sandbox.html static isolation asset", () => {
     for (const pkg of PREBUNDLED_PYODIDE_PACKAGES) {
       expect(html).toContain(pkg);
     }
+    expect(html).toContain("/workspace/skills/");
+    expect(html).toContain("0o444");
+    expect(html).toContain("0o555");
+    expect(html).toContain("mountSkillScriptsReadOnly");
+
+    // Verify both the iframe bootstrap <script> and embedded worker source compile cleanly
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    expect(() => new Function(scriptMatch![1])).not.toThrow();
+
+    const srcDoc = buildPyodideSandboxSrcDoc("https://workbench.corp.internal/assets/pyodide/");
+    const srcDocScriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(srcDoc);
+    expect(srcDocScriptMatch).not.toBeNull();
+    expect(() => new Function(srcDocScriptMatch![1])).not.toThrow();
+    expect(() => new Function(buildPyodideWorkerSource())).not.toThrow();
+  });
+
+  it("mounts skill scripts read-only (0o444 files, 0o555 dirs) inside worker MEMFS and never scans /workspace/skills/ as outputs", async () => {
+    // Run the real worker script inside a minimal Emscripten MEMFS harness
+    const workerSource = buildPyodideWorkerSource();
+
+    interface FakeNode {
+      isDir: boolean;
+      mode: number;
+      data?: Uint8Array;
+    }
+    const nodes = new Map<string, FakeNode>([
+      ["/", { isDir: true, mode: 0o755 }],
+      ["/workspace", { isDir: true, mode: 0o755 }],
+    ]);
+
+    const fakeFS = {
+      isDir: (mode: number) => (mode & 0o170000) === 0o040000,
+      mkdirTree: (dir: string) => {
+        const parts = dir.split("/").filter(Boolean);
+        let cur = "";
+        for (const p of parts) {
+          cur += `/${p}`;
+          if (!nodes.has(cur)) {
+            nodes.set(cur, { isDir: true, mode: 0o040755 });
+          }
+        }
+      },
+      writeFile: (path: string, data: Uint8Array) => {
+        const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+        const parentNode = nodes.get(parent);
+        if (!parentNode || !parentNode.isDir) {
+          throw new Error(`ENOENT parent ${parent}`);
+        }
+        if ((parentNode.mode & 0o200) === 0) {
+          throw new Error(`EACCES parent directory ${parent} is read-only`);
+        }
+        const existing = nodes.get(path);
+        if (existing && (existing.mode & 0o200) === 0) {
+          throw new Error(`EACCES file ${path} is read-only`);
+        }
+        nodes.set(path, { isDir: false, mode: 0o100644, data: new Uint8Array(data) });
+      },
+      readFile: (path: string) => {
+        const n = nodes.get(path);
+        if (!n || n.isDir || !n.data) throw new Error(`ENOENT ${path}`);
+        return n.data;
+      },
+      chmod: (path: string, mode: number) => {
+        const n = nodes.get(path);
+        if (!n) throw new Error(`ENOENT ${path}`);
+        n.mode = (n.isDir ? 0o040000 : 0o100000) | (mode & 0o777);
+      },
+      stat: (path: string) => {
+        const n = nodes.get(path);
+        if (!n) throw new Error(`ENOENT ${path}`);
+        return { mode: n.mode, size: n.data?.byteLength ?? 0 };
+      },
+      readdir: (dir: string) => {
+        const prefix = dir === "/" ? "/" : `${dir}/`;
+        const children = new Set<string>([".", ".."]);
+        for (const key of nodes.keys()) {
+          if (key.startsWith(prefix)) {
+            const rest = key.slice(prefix.length);
+            if (rest && !rest.includes("/")) children.add(rest);
+          }
+        }
+        return Array.from(children);
+      },
+      unlink: (path: string) => {
+        nodes.delete(path);
+      },
+      rmdir: (path: string) => {
+        nodes.delete(path);
+      },
+    };
+
+    const postedFromWorker: Array<Record<string, unknown>> = [];
+    const fakeSelf: Record<string, unknown> = {
+      postMessage: (msg: Record<string, unknown>) => postedFromWorker.push(msg),
+    };
+    const fakePyodide = {
+      FS: fakeFS,
+      globals: { get: () => ({ destroy: () => {} }) },
+      loadPackage: async () => {},
+      runPythonAsync: async (code: string) => {
+        if (code.includes("WRITE_OUTPUT")) {
+          fakeFS.writeFile("/workspace/outputs/report.csv", new TextEncoder().encode("a,b\n1,2\n"));
+        }
+      },
+    };
+
+    const runner = new Function("self", "importScripts", "loadPyodide", workerSource);
+    runner(fakeSelf, () => {}, async () => fakePyodide);
+
+    const onmessage = fakeSelf.onmessage as (ev: { data: Record<string, unknown> }) => Promise<void>;
+    await onmessage({
+      data: { type: "init", pyodideBaseUrl: "https://workbench.corp.internal/assets/pyodide/", prebundledPackages: [] },
+    });
+
+    const scriptA = new TextEncoder().encode("def helper_a(): return 1\n").buffer;
+    const scriptB = new TextEncoder().encode("def helper_b(): return 2\n").buffer;
+
+    await onmessage({
+      data: {
+        type: "exec",
+        execId: "exec-ro-1",
+        code: "WRITE_OUTPUT",
+        inputFiles: [],
+        skillScripts: [
+          { slug: "data-analysis-python", relativePath: "scripts/summarize_csv.py", data: scriptA },
+          { slug: "data-analysis-python", relativePath: "scripts/helpers/util.py", data: scriptB },
+        ],
+      },
+    });
+
+    // Verify exact mounted paths and POSIX read-only permissions (0o444 files, 0o555 dirs)
+    const fileA = nodes.get("/workspace/skills/data-analysis-python/scripts/summarize_csv.py");
+    const fileB = nodes.get("/workspace/skills/data-analysis-python/scripts/helpers/util.py");
+    expect(fileA).toBeDefined();
+    expect(fileB).toBeDefined();
+    expect(fileA!.mode & 0o777).toBe(0o444);
+    expect(fileB!.mode & 0o777).toBe(0o444);
+    expect(nodes.get("/workspace/skills/data-analysis-python/scripts/helpers")!.mode & 0o777).toBe(0o555);
+    expect(nodes.get("/workspace/skills/data-analysis-python/scripts")!.mode & 0o777).toBe(0o555);
+    expect(nodes.get("/workspace/skills/data-analysis-python")!.mode & 0o777).toBe(0o555);
+    expect(nodes.get("/workspace/skills")!.mode & 0o777).toBe(0o555);
+
+    // Attempting to overwrite a mounted skill script fails with EACCES
+    expect(() =>
+      fakeFS.writeFile(
+        "/workspace/skills/data-analysis-python/scripts/summarize_csv.py",
+        new Uint8Array([1, 2, 3])
+      )
+    ).toThrow(/read-only/i);
+
+    // Verify ONLY /workspace/outputs/* is promoted, NEVER /workspace/skills/*
+    const resultMsg = postedFromWorker.find((m) => m.type === "result" && m.execId === "exec-ro-1")!;
+    const outFiles = resultMsg.outputFiles as Array<{ name: string }>;
+    expect(outFiles.map((f) => f.name)).toEqual(["report.csv"]);
+
+    // Verify a second exec cleanly remounts read-only scripts without EACCES
+    await onmessage({
+      data: {
+        type: "exec",
+        execId: "exec-ro-2",
+        code: "pass",
+        inputFiles: [],
+        skillScripts: [
+          { slug: "other-skill", relativePath: "scripts/new_tool.py", data: new TextEncoder().encode("x = 1").buffer },
+        ],
+      },
+    });
+    expect(nodes.has("/workspace/skills/data-analysis-python/scripts/summarize_csv.py")).toBe(false);
+    expect(nodes.get("/workspace/skills/other-skill/scripts/new_tool.py")!.mode & 0o777).toBe(0o444);
   });
 });
 
@@ -72,6 +245,28 @@ describe("buildPyodideSandboxCsp & SrcDoc helpers", () => {
     expect(inferMimeTypeFromFilename("workbook.xlsx")).toBe(
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     );
+  });
+
+  it("validates skill slugs and canonical scripts/*.py paths strictly", () => {
+    expect(validateSkillSlug("data-analysis-python")).toBe("data-analysis-python");
+    expect(validateSkillSlug("sre_v2")).toBe("sre_v2");
+    expect(() => validateSkillSlug("../escape")).toThrow();
+    expect(() => validateSkillSlug("UPPERCASE")).toThrow();
+    expect(() => validateSkillSlug("-leading-dash")).toThrow();
+    expect(() => validateSkillSlug("")).toThrow();
+    expect(() => validateSkillSlug("a".repeat(65))).toThrow();
+
+    expect(validateSkillScriptRelativePath("scripts/summarize_csv.py")).toBe("scripts/summarize_csv.py");
+    expect(validateSkillScriptRelativePath("scripts/sub/helper.py")).toBe("scripts/sub/helper.py");
+    expect(() => validateSkillScriptRelativePath("scripts/deploy.sh")).toThrow(/pure-Python/i);
+    expect(() => validateSkillScriptRelativePath("references/guide.py")).toThrow(/scripts\//i);
+    expect(() => validateSkillScriptRelativePath("scripts/../secret.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("/scripts/abs.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("scripts\\win.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("scripts/.hidden.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("scripts/evil\0.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("C:/scripts/evil.py")).toThrow();
+    expect(() => validateSkillScriptRelativePath("scripts/%2e%2e/evil.py")).toThrow();
   });
 });
 
@@ -444,6 +639,127 @@ describe("PyodideIframeExecutor", () => {
       exitCode: 0,
       outputFiles: [],
     });
-    await run3;
+    const res3 = await run3;
+    expect(res3.exitCode).toBe(0);
+  });
+
+  it("validates req.skillScripts, transfers them as ArrayBuffer transferables, and counts them toward the 50 MB cap", async () => {
+    const executor = createExecutor();
+
+    // 1. Invalid slug or non-.py / traversal script path rejected before spawning iframe
+    await expect(
+      executor.execute(
+        {
+          chatId: "c-bad-slug",
+          language: "python",
+          code: "pass",
+          skillScripts: [
+            { slug: "../escape", relativePath: "scripts/run.py", data: new ArrayBuffer(8) },
+          ],
+        },
+        () => {}
+      )
+    ).rejects.toThrow(/slug/i);
+
+    await expect(
+      executor.execute(
+        {
+          chatId: "c-bad-sh",
+          language: "python",
+          code: "pass",
+          skillScripts: [
+            { slug: "ops-helper", relativePath: "scripts/deploy.sh", data: new ArrayBuffer(8) },
+          ],
+        },
+        () => {}
+      )
+    ).rejects.toThrow(/pure-Python/i);
+
+    // 2. Combined inputFiles + skillScripts > 50 MB rejected before spawning iframe
+    const thirtyMb = new ArrayBuffer(30 * 1024 * 1024);
+    const twentyOneMb = new ArrayBuffer(21 * 1024 * 1024);
+    await expect(
+      executor.execute(
+        {
+          chatId: "c-cap",
+          language: "python",
+          code: "pass",
+          inputFiles: [{ name: "data.csv", data: thirtyMb }],
+          skillScripts: [
+            { slug: "data-analysis-python", relativePath: "scripts/huge.py", data: twentyOneMb },
+          ],
+        },
+        () => {}
+      )
+    ).rejects.toThrow(/50 MB/);
+    expect(executor.hasActiveIframe()).toBe(false);
+
+    // 3. Valid inputFiles + skillScripts both transferred as ArrayBuffer transferables
+    const csvBuf = new TextEncoder().encode("x\n1\n").buffer;
+    const pyBuf = new TextEncoder().encode("def summarize(): return 1\n").buffer;
+
+    const execPromise = executor.execute(
+      {
+        chatId: "c-skills",
+        language: "python",
+        code: "print('ok')",
+        inputFiles: [{ name: "data.csv", data: csvBuf }],
+        skillScripts: [
+          {
+            slug: "data-analysis-python",
+            relativePath: "scripts/summarize_csv.py",
+            data: pyBuf,
+          },
+        ],
+      },
+      () => {}
+    );
+
+    const iframe = executor.getIframeElement()!;
+    const posted: Array<{ data: Record<string, unknown>; transfer?: Transferable[] }> = [];
+    vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(
+      (data: unknown, _origin?: unknown, transfer?: unknown) => {
+        posted.push({
+          data: data as Record<string, unknown>,
+          transfer: transfer as Transferable[] | undefined,
+        });
+      }
+    );
+
+    dispatchFromIframe(iframe, { type: "sandbox-loaded" });
+    const token = String(posted[0].data.sessionToken);
+    dispatchFromIframe(iframe, { type: "ready", sessionToken: token });
+
+    await vi.waitFor(() => {
+      expect(posted.some((p) => p.data.type === "exec")).toBe(true);
+    });
+
+    const execCall = posted.find((p) => p.data.type === "exec")!;
+    const sentInputs = execCall.data.inputFiles as Array<{ name: string; data: ArrayBuffer }>;
+    const sentScripts = execCall.data.skillScripts as Array<{
+      slug: string;
+      relativePath: string;
+      data: ArrayBuffer;
+    }>;
+    expect(sentInputs).toHaveLength(1);
+    expect(sentScripts).toHaveLength(1);
+    expect(sentScripts[0].slug).toBe("data-analysis-python");
+    expect(sentScripts[0].relativePath).toBe("scripts/summarize_csv.py");
+    expect(execCall.transfer).toHaveLength(2);
+    expect(execCall.transfer).toContain(sentInputs[0].data);
+    expect(execCall.transfer).toContain(sentScripts[0].data);
+
+    dispatchFromIframe(iframe, {
+      type: "result",
+      sessionToken: token,
+      execId: String(execCall.data.execId),
+      exitCode: 0,
+      stdout: "ok\n",
+      outputFiles: [],
+    });
+
+    const result = await execPromise;
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("ok\n");
   });
 });

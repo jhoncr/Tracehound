@@ -1,24 +1,27 @@
 /**
  * Multi-Turn Client-Side Agent Loop for AI Workbench (Local-First Edition).
  *
- * Capabilities & Guardrails (TRD §6.2):
- * - Streams OpenAI-compatible SSE deltas (`content`, `reasoning_content`, incremental `tool_calls`).
- * - Persists user & assistant messages (including partial drafts) in `WorkspaceRepository`.
- * - Enforces hard `maxSteps` (default 8) returning `pausedReason: "max_steps"`.
- * - Duplicate identical `(tool, canonicalArgs)` loop detection with model guidance.
- * - Clean `AbortSignal` cancellation across LLM, MCP, HITL waits, and Pyodide while
- *   preserving partial streamed content (`partial: true`).
- * - Non-tool-calling fallback (`model.supportsTools === false`): degrades cleanly to
- *   RAG-only mode (`ragOnlyMode: true`), auto-injecting enterprise search (if enabled)
- *   + local room BM25 excerpts without sending a `tools` payload.
- * - HITL approval pause/resume persisting `pendingApproval` on the chat +
- *   `reconcileStaleApprovals` marking orphaned approvals from prior tab sessions as
- *   `status: "cancelled_reload"`.
- * - Catches `TokenExpiredError`, preserves partial state, calls `onTokenExpired?.()`,
- *   and returns `pausedReason: "token_expired"`.
+ * Capabilities & Guardrails (TRD §6.2 & §6.3):
+ * - Streams OpenAI-compatible SSE deltas (`content`, `reasoning_content`/`reasoning`,
+ *   incremental `<think>...</think>` blocks split across chunks, incremental `tool_calls`).
+ * - Gates `stream_options: { include_usage: true }` strictly behind
+ *   `model.supportsStreamUsage === true`, and incorporates actual `usage.prompt_tokens`
+ *   into `ContextBudgetSnapshot` whenever returned by vLLM.
+ * - Self-corrects malformed `delta.tool_calls` JSON arguments by returning a structured
+ *   `role: "tool"` JSON error back to the LLM without crashing or passing `{}`.
+ * - Deterministically resolves `/skill-name` triggers in BOTH tool-calling mode AND
+ *   RAG-only fallback mode (`model.supportsTools === false`), injecting full `SKILL.md`
+ *   + bundled file manifest and mounting `scripts/*.py` into `run_python`.
+ * - Classifies actionable upstream errors (`token_expired`, `rate_limited` with
+ *   `retryAfterSeconds`, `context_length`, `aborted`, `generic`).
+ * - Supports Edit & Regenerate via `skipAppendUserMessage?: boolean`.
+ * - Enforces hard `maxSteps` (default 8), duplicate call detection, 32 KiB output
+ *   truncation, HITL approval persistence + `reconcileStaleApprovals`, and clean
+ *   `AbortSignal` cancellation preserving partial streamed drafts.
  */
 
 import {
+  GatewayHttpError,
   TokenExpiredError,
   type Artifact,
   type Chat,
@@ -45,10 +48,23 @@ import {
   type ContextBudgetSnapshot,
 } from "./contextBudget";
 import { WorkbenchMcpClient } from "./mcpClient";
-import { buildSkillIndexPrompt } from "./skills";
+import {
+  buildSkillIndexPrompt,
+  extractSlashSkillTriggers,
+  formatLoadedSkillBundle,
+  loadFullSkillBundle,
+  type LoadedSkillBundle,
+} from "./skills";
 import { buildAgentToolSet, truncateToolOutput } from "./tools";
 
 export const DEFAULT_MAX_STEPS = 8;
+
+export type AgentErrorKind =
+  | "token_expired"
+  | "rate_limited"
+  | "context_length"
+  | "aborted"
+  | "generic";
 
 export interface AgentTurnOptions {
   room: Room;
@@ -64,6 +80,7 @@ export interface AgentTurnOptions {
   executor: ExecutionProvider;
   attachedArtifactIds: string[];
   maxSteps?: number;
+  skipAppendUserMessage?: boolean;
   signal?: AbortSignal;
   onAssistantDraft?: (draft: Partial<Message>) => void;
   onBudgetUpdate?: (budget: ContextBudgetSnapshot) => void;
@@ -75,6 +92,10 @@ export interface AgentTurnOptions {
 export interface AgentTurnResult {
   assistantMessage: Message;
   pausedReason?: "max_steps" | "token_expired" | "aborted" | "error";
+  errorKind?: AgentErrorKind;
+  retryAfterSeconds?: number;
+  errorMessage?: string;
+  triggeredSkillSlugs?: string[];
   budget: ContextBudgetSnapshot;
 }
 
@@ -94,6 +115,109 @@ interface LlmMessage extends BudgetMessage {
   tool_call_id?: string;
 }
 
+interface StreamUsageInfo {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
+export interface ThinkTagStreamParser {
+  push(chunk: string): { contentDelta: string; reasoningDelta: string };
+  flush(): { contentDelta: string; reasoningDelta: string };
+}
+
+const THINK_OPEN_TAG = "<think>";
+const THINK_CLOSE_TAG = "</think>";
+
+const CONTEXT_LENGTH_PATTERNS = [
+  /context_length_exceeded/i,
+  /maximum context length/i,
+  /context window/i,
+  /too many tokens/i,
+  /exceeds the maximum context/i,
+  /prompt is too long/i,
+  /max_model_len/i,
+  /input is too long/i,
+  /reduce the length of the messages/i,
+];
+
+/**
+ * Stateful incremental `<think>...</think>` streaming parser for vLLM models
+ * that emit inline reasoning tags inside `delta.content` (including tags split
+ * arbitrarily across SSE chunks).
+ */
+export function createThinkTagStreamParser(): ThinkTagStreamParser {
+  let inThink = false;
+  let pending = "";
+
+  return {
+    push(chunk: string): { contentDelta: string; reasoningDelta: string } {
+      if (!chunk) {
+        return { contentDelta: "", reasoningDelta: "" };
+      }
+
+      pending += chunk;
+      let contentDelta = "";
+      let reasoningDelta = "";
+
+      while (pending.length > 0) {
+        const target = inThink ? THINK_CLOSE_TAG : THINK_OPEN_TAG;
+        const lower = pending.toLowerCase();
+        const tagIdx = lower.indexOf(target);
+
+        if (tagIdx !== -1) {
+          const before = pending.slice(0, tagIdx);
+          if (before) {
+            if (inThink) {
+              reasoningDelta += before;
+            } else {
+              contentDelta += before;
+            }
+          }
+          pending = pending.slice(tagIdx + target.length);
+          inThink = !inThink;
+          continue;
+        }
+
+        // Retain the longest suffix of `pending` that could be a prefix of `target`
+        const maxKeep = Math.min(lower.length, target.length - 1);
+        let keepLen = 0;
+        for (let len = maxKeep; len >= 1; len--) {
+          if (lower.endsWith(target.slice(0, len))) {
+            keepLen = len;
+            break;
+          }
+        }
+
+        const safeEmitLen = pending.length - keepLen;
+        if (safeEmitLen > 0) {
+          const emit = pending.slice(0, safeEmitLen);
+          if (inThink) {
+            reasoningDelta += emit;
+          } else {
+            contentDelta += emit;
+          }
+          pending = pending.slice(safeEmitLen);
+        }
+        break;
+      }
+
+      return { contentDelta, reasoningDelta };
+    },
+
+    flush(): { contentDelta: string; reasoningDelta: string } {
+      if (!pending) {
+        return { contentDelta: "", reasoningDelta: "" };
+      }
+      const tail = pending;
+      pending = "";
+      return inThink
+        ? { contentDelta: "", reasoningDelta: tail }
+        : { contentDelta: tail, reasoningDelta: "" };
+    },
+  };
+}
+
 function generateId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `${prefix}-${crypto.randomUUID()}`;
@@ -105,6 +229,79 @@ function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { name?: string; code?: string };
   return e.name === "AbortError" || e.code === "ABORT_ERR";
+}
+
+function isContextLengthOverflow(err: GatewayHttpError): boolean {
+  if (err.isContextLengthError === true) {
+    return true;
+  }
+  const combined = `${err.code ?? ""} ${err.detail ?? ""} ${err.message ?? ""}`;
+  return CONTEXT_LENGTH_PATTERNS.some((pattern) => pattern.test(combined));
+}
+
+interface ClassifiedError {
+  pausedReason: "token_expired" | "aborted" | "error";
+  errorKind: AgentErrorKind;
+  errorMessage?: string;
+  retryAfterSeconds?: number;
+}
+
+function classifyTurnError(err: unknown, signal?: AbortSignal): ClassifiedError {
+  if (err instanceof TokenExpiredError) {
+    return {
+      pausedReason: "token_expired",
+      errorKind: "token_expired",
+      errorMessage: err.detail || err.message,
+    };
+  }
+
+  if (signal?.aborted || isAbortError(err)) {
+    return {
+      pausedReason: "aborted",
+      errorKind: "aborted",
+    };
+  }
+
+  if (err instanceof GatewayHttpError) {
+    if (err.status === 429) {
+      const retryAfterSeconds =
+        typeof err.retryAfterSeconds === "number" &&
+        Number.isFinite(err.retryAfterSeconds) &&
+        err.retryAfterSeconds >= 0
+          ? Math.ceil(err.retryAfterSeconds)
+          : undefined;
+      const baseMsg =
+        retryAfterSeconds !== undefined
+          ? `Rate limited — retry in ${retryAfterSeconds}s.`
+          : "Rate limited — please wait a moment and retry.";
+      return {
+        pausedReason: "error",
+        errorKind: "rate_limited",
+        retryAfterSeconds,
+        errorMessage: baseMsg,
+      };
+    }
+
+    if (err.status === 400 && isContextLengthOverflow(err)) {
+      return {
+        pausedReason: "error",
+        errorKind: "context_length",
+        errorMessage: "Context window exceeded — trim older turns or detach an artifact.",
+      };
+    }
+
+    return {
+      pausedReason: "error",
+      errorKind: "generic",
+      errorMessage: err.detail || err.message,
+    };
+  }
+
+  return {
+    pausedReason: "error",
+    errorKind: "generic",
+    errorMessage: err instanceof Error ? err.message : String(err),
+  };
 }
 
 function canonicalizeValue(value: unknown): unknown {
@@ -131,13 +328,15 @@ function buildToolCallSignature(toolName: string, rawArgumentsJson: string): str
   }
 }
 
-function safeParseToolArgs(rawArgumentsJson: string): {
-  ok: true;
-  args: Record<string, unknown>;
-} | {
-  ok: false;
-  error: string;
-} {
+function safeParseToolArgs(rawArgumentsJson: string):
+  | {
+      ok: true;
+      args: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      error: string;
+    } {
   const trimmed = (rawArgumentsJson ?? "").trim();
   if (!trimmed) {
     return { ok: true, args: {} };
@@ -195,6 +394,7 @@ function buildBaseSystemPrompt(opts: {
   room: Room;
   pinnedDocs: PinnedDoc[];
   skillIndexPrompt: string;
+  triggeredSkillsPrompt: string;
   attachmentsTextContext: string;
   ragOnlyMode: boolean;
   ragContext?: string;
@@ -213,7 +413,7 @@ function buildBaseSystemPrompt(opts: {
   } else {
     const toolHints: string[] = [
       "- Use `search_room_artifacts` / `read_artifact` to inspect local room files and `write_artifact` to create or update versioned room artifacts.",
-      "- Call `load_skill(slug)` whenever a listed room skill applies to the user's task.",
+      "- Call `load_skill(slug)` whenever a listed room skill applies, and `read_skill_file(slug, relative_path)` to read its bundled references or templates.",
     ];
     if (opts.searchEnabled) {
       toolHints.unshift(
@@ -222,7 +422,7 @@ function buildBaseSystemPrompt(opts: {
     }
     if (opts.pythonAvailable) {
       toolHints.push(
-        "- Use `run_python` for data analysis, CSV/XLSX/PDF processing, and matplotlib charts (read inputs from `/workspace/inputs/` and save artifacts to `/workspace/outputs/`)."
+        "- Use `run_python` for data analysis, CSV/XLSX/PDF processing, and matplotlib charts (read inputs from `/workspace/inputs/`, pure-Python skill scripts from `/workspace/skills/<slug>/scripts/`, and save artifacts to `/workspace/outputs/`)."
       );
     }
     sections.push(`## Tool Usage Guidelines\n${toolHints.join("\n")}`);
@@ -239,6 +439,11 @@ function buildBaseSystemPrompt(opts: {
 
   if (!opts.ragOnlyMode && opts.skillIndexPrompt) {
     sections.push(opts.skillIndexPrompt);
+  }
+
+  // Deterministic `/skill-name` triggers apply in BOTH tool-calling mode AND RAG-only mode
+  if (opts.triggeredSkillsPrompt) {
+    sections.push(opts.triggeredSkillsPrompt);
   }
 
   if (opts.attachmentsTextContext) {
@@ -305,9 +510,12 @@ async function streamSingleCompletion(opts: {
   content: string;
   reasoning: string;
   toolCalls: AssembledToolCall[];
+  usage?: StreamUsageInfo;
 }> {
   let content = "";
   let reasoning = "";
+  let usage: StreamUsageInfo | undefined;
+  const thinkParser = createThinkTagStreamParser();
   const toolCallBuilders = new Map<
     number,
     { id: string; type: "function"; name: string; arguments: string }
@@ -316,6 +524,31 @@ async function streamSingleCompletion(opts: {
   await opts.gateway.streamChatCompletion(
     opts.requestBody,
     (chunk) => {
+      // Capture vLLM/OpenAI usage even on final usage-only chunks (`choices: []`)
+      const rawUsage = chunk.usage as Record<string, unknown> | undefined;
+      if (rawUsage && typeof rawUsage === "object") {
+        const promptTokens =
+          typeof rawUsage.prompt_tokens === "number" && Number.isFinite(rawUsage.prompt_tokens)
+            ? rawUsage.prompt_tokens
+            : undefined;
+        const completionTokens =
+          typeof rawUsage.completion_tokens === "number" &&
+          Number.isFinite(rawUsage.completion_tokens)
+            ? rawUsage.completion_tokens
+            : undefined;
+        const totalTokens =
+          typeof rawUsage.total_tokens === "number" && Number.isFinite(rawUsage.total_tokens)
+            ? rawUsage.total_tokens
+            : undefined;
+        if (
+          promptTokens !== undefined ||
+          completionTokens !== undefined ||
+          totalTokens !== undefined
+        ) {
+          usage = { promptTokens, completionTokens, totalTokens };
+        }
+      }
+
       const choices = chunk.choices;
       if (!Array.isArray(choices) || choices.length === 0) {
         return;
@@ -333,11 +566,7 @@ async function streamSingleCompletion(opts: {
       let textDelta = "";
       let reasoningDelta = "";
 
-      if (typeof delta.content === "string" && delta.content.length > 0) {
-        content += delta.content;
-        textDelta = delta.content;
-      }
-
+      // 1. Explicit vLLM reasoning fields (`delta.reasoning_content` / `delta.reasoning`)
       const rawReasoning =
         typeof delta.reasoning_content === "string"
           ? delta.reasoning_content
@@ -346,9 +575,23 @@ async function streamSingleCompletion(opts: {
             : "";
       if (rawReasoning.length > 0) {
         reasoning += rawReasoning;
-        reasoningDelta = rawReasoning;
+        reasoningDelta += rawReasoning;
       }
 
+      // 2. Incremental `<think>...</think>` parsing on `delta.content`
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        const parsed = thinkParser.push(delta.content);
+        if (parsed.contentDelta.length > 0) {
+          content += parsed.contentDelta;
+          textDelta += parsed.contentDelta;
+        }
+        if (parsed.reasoningDelta.length > 0) {
+          reasoning += parsed.reasoningDelta;
+          reasoningDelta += parsed.reasoningDelta;
+        }
+      }
+
+      // 3. Incremental `delta.tool_calls` assembly buffered by index
       if (Array.isArray(delta.tool_calls)) {
         for (let i = 0; i < delta.tool_calls.length; i++) {
           const tc = delta.tool_calls[i] as Record<string, unknown> | undefined;
@@ -386,6 +629,14 @@ async function streamSingleCompletion(opts: {
     opts.signal
   );
 
+  // Flush any buffered partial `<think>` prefix at end of stream
+  const flushed = thinkParser.flush();
+  if (flushed.contentDelta || flushed.reasoningDelta) {
+    content += flushed.contentDelta;
+    reasoning += flushed.reasoningDelta;
+    opts.onTextDelta(flushed.contentDelta, flushed.reasoningDelta);
+  }
+
   const toolCalls: AssembledToolCall[] = Array.from(toolCallBuilders.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([, b]) => ({
@@ -398,7 +649,7 @@ async function streamSingleCompletion(opts: {
     }))
     .filter((tc) => tc.function.name.length > 0);
 
-  return { content, reasoning, toolCalls };
+  return { content, reasoning, toolCalls, usage };
 }
 
 /**
@@ -475,6 +726,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     searchManager,
     executor,
     attachedArtifactIds,
+    skipAppendUserMessage = false,
     signal,
     onAssistantDraft,
     onBudgetUpdate,
@@ -490,8 +742,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 
   const ragOnlyMode = model.supportsTools === false;
 
-  // 1. Persist user message if prompt text is non-empty
-  if (userPrompt.trim().length > 0) {
+  // 1. Persist user message unless regenerating an edited user turn (`skipAppendUserMessage`)
+  if (!skipAppendUserMessage && userPrompt.trim().length > 0) {
     await repo.appendMessage({
       chatId: chat.id,
       role: "user",
@@ -504,21 +756,26 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   }
 
   // 2. Load room context in parallel
-  const [historyMessages, pinnedDocs, personalSkills, personalMcpServers, preparedAttachments] =
-    await Promise.all([
-      repo.listMessages(chat.id),
-      repo.listPinnedDocs(room.id),
-      repo.listPersonalSkills(),
-      repo.listPersonalMcpServers(),
-      prepareAttachedArtifacts({
-        roomId: room.id,
-        attachedArtifactIds,
-        userPrompt,
-        model,
-        repo,
-        searchManager,
-      }),
-    ]);
+  const [historyMessages, pinnedDocs, personalSkills, personalMcpServers] = await Promise.all([
+    repo.listMessages(chat.id),
+    repo.listPinnedDocs(room.id),
+    repo.listPersonalSkills(),
+    repo.listPersonalMcpServers(),
+  ]);
+
+  const effectiveUserPrompt =
+    userPrompt.trim().length > 0
+      ? userPrompt
+      : ([...historyMessages].reverse().find((m) => m.role === "user")?.content ?? "");
+
+  const preparedAttachments = await prepareAttachedArtifacts({
+    roomId: room.id,
+    attachedArtifactIds,
+    userPrompt: effectiveUserPrompt,
+    model,
+    repo,
+    searchManager,
+  });
 
   // 3. Create persisted assistant placeholder message so partial drafts always survive
   let assistantMessage = await repo.appendMessage({
@@ -539,6 +796,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   let allCitations: Citation[] = [];
   const allToolCalls: ToolCallRecord[] = [];
   const allProducedArtifactIds: string[] = [];
+  const triggeredSkillSlugs: string[] = [];
+  const loadedSkillSlugs = new Set<string>();
 
   const emitDraft = (partial = true) => {
     onAssistantDraft?.({
@@ -571,24 +830,86 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     return assistantMessage;
   };
 
+  const buildErrorResult = async (
+    err: unknown,
+    budget: ContextBudgetSnapshot
+  ): Promise<AgentTurnResult> => {
+    const classified = classifyTurnError(err, signal);
+    await persistAssistant({ partial: true, errorMessage: classified.errorMessage });
+    emitDraft(true);
+    if (classified.errorKind === "token_expired") {
+      onTokenExpired?.();
+    }
+    return {
+      assistantMessage,
+      pausedReason: classified.pausedReason,
+      errorKind: classified.errorKind,
+      retryAfterSeconds: classified.retryAfterSeconds,
+      errorMessage: classified.errorMessage,
+      triggeredSkillSlugs: [...triggeredSkillSlugs],
+      budget,
+    };
+  };
+
   // Early abort check
   if (signal?.aborted) {
     const emptyBudget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
     onBudgetUpdate?.(emptyBudget);
     await persistAssistant({ partial: true });
-    return { assistantMessage, pausedReason: "aborted", budget: emptyBudget };
+    return {
+      assistantMessage,
+      pausedReason: "aborted",
+      errorKind: "aborted",
+      triggeredSkillSlugs: [],
+      budget: emptyBudget,
+    };
   }
 
-  // 4. For RAG-only mode (non-tool-calling vLLM models), auto-retrieve enterprise + local BM25 context
+  // 4. Deterministic `/skill-name` triggering (works in BOTH tool-calling AND RAG-only modes!)
+  const triggeredBundles: LoadedSkillBundle[] = [];
+  const candidateSlashSlugs = extractSlashSkillTriggers(effectiveUserPrompt);
+  for (const slug of candidateSlashSlugs) {
+    try {
+      const bundle = await loadFullSkillBundle(slug, {
+        orgSkills: catalog.skills ?? [],
+        personalSkills,
+        repo,
+        gateway,
+        signal,
+      });
+      if (bundle && !triggeredSkillSlugs.includes(bundle.slug)) {
+        triggeredSkillSlugs.push(bundle.slug);
+        loadedSkillSlugs.add(bundle.slug);
+        triggeredBundles.push(bundle);
+      }
+    } catch (err) {
+      if (err instanceof TokenExpiredError || signal?.aborted || isAbortError(err)) {
+        const emptyBudget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
+        return await buildErrorResult(err, emptyBudget);
+      }
+      // Soft-degrade if a lazy org skill file fetch fails transiently
+    }
+  }
+
+  const triggeredSkillsPrompt =
+    triggeredBundles.length > 0
+      ? [
+          "## Explicitly Invoked Skills (Deterministic `/skill-name` Trigger)",
+          "The user explicitly invoked the following skill(s) for this turn. Follow their instructions closely:",
+          ...triggeredBundles.map((bundle) => formatLoadedSkillBundle(bundle)),
+        ].join("\n\n")
+      : "";
+
+  // 5. For RAG-only mode (non-tool-calling vLLM models), auto-retrieve enterprise + local BM25 context
   let ragContext = "";
-  if (ragOnlyMode && userPrompt.trim()) {
+  if (ragOnlyMode && effectiveUserPrompt.trim()) {
     const ragSections: string[] = [];
 
     if (searchCapabilities.enabled) {
       try {
         const searchResp = await gateway.searchQuery(
           {
-            query: userPrompt,
+            query: effectiveUserPrompt,
             source_types:
               room.defaultSearchScope.length > 0 ? room.defaultSearchScope : undefined,
             limit: 5,
@@ -622,23 +943,16 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           );
         }
       } catch (err) {
-        if (err instanceof TokenExpiredError) {
+        if (err instanceof TokenExpiredError || signal?.aborted || isAbortError(err)) {
           const budget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
-          await persistAssistant({ partial: true, errorMessage: err.detail });
-          onTokenExpired?.();
-          return { assistantMessage, pausedReason: "token_expired", budget };
-        }
-        if (signal?.aborted || isAbortError(err)) {
-          const budget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
-          await persistAssistant({ partial: true });
-          return { assistantMessage, pausedReason: "aborted", budget };
+          return await buildErrorResult(err, budget);
         }
         // Soft-degrade on transient search error in RAG-only mode
       }
     }
 
     try {
-      const localHits = await searchManager.searchRoom(room.id, userPrompt, 5);
+      const localHits = await searchManager.searchRoom(room.id, effectiveUserPrompt, 5);
       if (localHits.length > 0) {
         const artCitations: Citation[] = localHits.map((hit) => ({
           id: generateId("rag-art"),
@@ -669,9 +983,9 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
   }
 
-  // 5. Build progressive-disclosure skill index & unified tool registry
+  // 6. Build progressive-disclosure skill index & unified tool registry
   const skillIndexPrompt = buildSkillIndexPrompt(
-    catalog.skills,
+    catalog.skills ?? [],
     personalSkills,
     room.enabledSkillIds
   );
@@ -695,37 +1009,24 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         executor,
         mcpClient,
         attachedArtifactIds,
+        loadedSkillSlugs,
         onArtifactCreated,
         signal,
       });
       toolMap = toolSet.toolMap;
       openAiTools = toolSet.openAiTools;
     } catch (err) {
-      if (err instanceof TokenExpiredError) {
-        const budget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
-        await persistAssistant({ partial: true, errorMessage: err.detail });
-        onTokenExpired?.();
-        return { assistantMessage, pausedReason: "token_expired", budget };
-      }
-      if (signal?.aborted || isAbortError(err)) {
-        const budget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
-        await persistAssistant({ partial: true });
-        return { assistantMessage, pausedReason: "aborted", budget };
-      }
       const budget = computeContextBudget([], model.contextWindow, model.defaultMaxTokens);
-      await persistAssistant({
-        partial: true,
-        errorMessage: err instanceof Error ? err.message : String(err),
-      });
-      return { assistantMessage, pausedReason: "error", budget };
+      return await buildErrorResult(err, budget);
     }
   }
 
-  // 6. Assemble OpenAI conversation messages
+  // 7. Assemble OpenAI conversation messages
   const systemPrompt = buildBaseSystemPrompt({
     room,
     pinnedDocs,
     skillIndexPrompt,
+    triggeredSkillsPrompt,
     attachmentsTextContext: preparedAttachments.textContext,
     ragOnlyMode,
     ragContext,
@@ -735,13 +1036,12 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 
   const llmMessages: LlmMessage[] = [{ role: "system", content: systemPrompt }];
 
-  // Filter out the assistant placeholder message we just created (it's after historyMessages,
-  // or guard by id just in case) and build clean chat history
+  // Filter out the assistant placeholder message we just created
   const conversationHistory = historyMessages.filter(
     (m) => m.id !== assistantMessage.id && (m.role === "user" || m.role === "assistant")
   );
 
-  // Find index of the latest user message so vision images attach to it ONLY when model.supportsVision === true
+  // Find index of the latest user message so vision images attach ONLY when model.supportsVision === true
   let lastUserHistIdx = -1;
   for (let i = conversationHistory.length - 1; i >= 0; i--) {
     if (conversationHistory[i].role === "user") {
@@ -781,13 +1081,19 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     model.defaultMaxTokens
   );
 
-  // 7. Execute turn loop (1 step for RAG-only mode; up to `maxSteps` for tool-calling mode)
+  // 8. Execute turn loop (1 step for RAG-only mode; up to `maxSteps` for tool-calling mode)
   const effectiveMaxSteps = ragOnlyMode ? 1 : maxSteps;
 
   for (let step = 0; step < effectiveMaxSteps; step++) {
     if (signal?.aborted) {
       await persistAssistant({ partial: true });
-      return { assistantMessage, pausedReason: "aborted", budget: latestBudget };
+      return {
+        assistantMessage,
+        pausedReason: "aborted",
+        errorKind: "aborted",
+        triggeredSkillSlugs: [...triggeredSkillSlugs],
+        budget: latestBudget,
+      };
     }
 
     // Apply sliding-window context budget pruning before every LLM call
@@ -806,6 +1112,11 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       stream: true,
     };
 
+    // vLLM `supports_stream_usage` gating: ONLY include `stream_options` when explicitly supported!
+    if (model.supportsStreamUsage === true) {
+      requestBody.stream_options = { include_usage: true };
+    }
+
     // NEVER send `tools` payload when model.supportsTools === false (ragOnlyMode)
     if (!ragOnlyMode && openAiTools.length > 0) {
       requestBody.tools = openAiTools;
@@ -813,12 +1124,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
 
     const baseContentBeforeStep = accumulatedContent;
+    const baseReasoningBeforeStep = accumulatedReasoning;
     let stepText = "";
+    let stepReasoning = "";
 
     let completion: {
       content: string;
       reasoning: string;
       toolCalls: AssembledToolCall[];
+      usage?: StreamUsageInfo;
     };
 
     try {
@@ -834,49 +1148,59 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
               : stepText;
           }
           if (reasoningDelta) {
-            accumulatedReasoning += reasoningDelta;
+            stepReasoning += reasoningDelta;
+            accumulatedReasoning = baseReasoningBeforeStep
+              ? `${baseReasoningBeforeStep}\n\n${stepReasoning}`
+              : stepReasoning;
           }
           emitDraft(true);
         },
       });
     } catch (err) {
-      if (err instanceof TokenExpiredError) {
-        await persistAssistant({ partial: true, errorMessage: err.detail });
-        onTokenExpired?.();
-        return {
-          assistantMessage,
-          pausedReason: "token_expired",
-          budget: latestBudget,
-        };
-      }
-      if (signal?.aborted || isAbortError(err)) {
-        await persistAssistant({ partial: true });
-        return {
-          assistantMessage,
-          pausedReason: "aborted",
-          budget: latestBudget,
-        };
-      }
-      const errMsg = err instanceof Error ? err.message : String(err);
-      await persistAssistant({ partial: true, errorMessage: errMsg });
-      return {
-        assistantMessage,
-        pausedReason: "error",
-        budget: latestBudget,
-      };
+      return await buildErrorResult(err, latestBudget);
     }
 
-    // Re-sync accumulated content cleanly
+    // Re-sync accumulated content and reasoning cleanly
     if (completion.content) {
       accumulatedContent = baseContentBeforeStep
         ? `${baseContentBeforeStep}\n\n${completion.content}`
         : completion.content;
     }
+    if (completion.reasoning) {
+      accumulatedReasoning = baseReasoningBeforeStep
+        ? `${baseReasoningBeforeStep}\n\n${completion.reasoning}`
+        : completion.reasoning;
+    }
+
+    // Incorporate actual `prompt_tokens` returned by vLLM into `ContextBudgetSnapshot`
+    if (
+      completion.usage?.promptTokens !== undefined &&
+      Number.isFinite(completion.usage.promptTokens) &&
+      completion.usage.promptTokens >= 0
+    ) {
+      const actualPromptTokens = completion.usage.promptTokens;
+      const percent =
+        latestBudget.maxTokens > 0
+          ? Math.min(100, Math.round((actualPromptTokens / latestBudget.maxTokens) * 100))
+          : 100;
+      latestBudget = {
+        ...latestBudget,
+        usedTokens: actualPromptTokens,
+        percent,
+      };
+      onBudgetUpdate?.(latestBudget);
+    }
 
     if (signal?.aborted) {
       await persistAssistant({ partial: true });
       emitDraft(true);
-      return { assistantMessage, pausedReason: "aborted", budget: latestBudget };
+      return {
+        assistantMessage,
+        pausedReason: "aborted",
+        errorKind: "aborted",
+        triggeredSkillSlugs: [...triggeredSkillSlugs],
+        budget: latestBudget,
+      };
     }
 
     // If no tool calls (or RAG-only mode), we are done!
@@ -885,6 +1209,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       emitDraft(false);
       return {
         assistantMessage,
+        triggeredSkillSlugs: [...triggeredSkillSlugs],
         budget: latestBudget,
       };
     }
@@ -900,7 +1225,13 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     for (const tc of completion.toolCalls) {
       if (signal?.aborted) {
         await persistAssistant({ partial: true });
-        return { assistantMessage, pausedReason: "aborted", budget: latestBudget };
+        return {
+          assistantMessage,
+          pausedReason: "aborted",
+          errorKind: "aborted",
+          triggeredSkillSlugs: [...triggeredSkillSlugs],
+          budget: latestBudget,
+        };
       }
 
       const toolName = tc.function.name;
@@ -924,6 +1255,27 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           tool_call_id: tc.id,
           content: `Error: Tool "${toolName}" is not available in this room. Choose from the provided tool definitions or answer directly.`,
         });
+        await persistAssistant({ partial: true });
+        emitDraft(true);
+        continue;
+      }
+
+      // Parse JSON arguments FIRST so malformed streamed tool JSON triggers self-correction
+      const parsedArgs = safeParseToolArgs(tc.function.arguments);
+      if (!parsedArgs.ok) {
+        record.status = "error";
+        record.resultPreview = parsedArgs.error;
+        const structuredError = JSON.stringify({
+          error: `Malformed JSON arguments for tool "${toolName}": ${parsedArgs.error}. Return valid JSON object arguments and retry.`,
+          tool: toolName,
+          raw_arguments: tc.function.arguments.slice(0, 1000),
+        });
+        llmMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: structuredError,
+        });
+        await persistAssistant({ partial: true });
         emitDraft(true);
         continue;
       }
@@ -939,20 +1291,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           tool_call_id: tc.id,
           content: guidance,
         });
-        emitDraft(true);
-        continue;
-      }
-
-      // Parse JSON arguments
-      const parsedArgs = safeParseToolArgs(tc.function.arguments);
-      if (!parsedArgs.ok) {
-        record.status = "error";
-        record.resultPreview = parsedArgs.error;
-        llmMessages.push({
-          role: "tool",
-          tool_call_id: tc.id,
-          content: `Error parsing tool arguments for "${toolName}": ${parsedArgs.error}`,
-        });
+        await persistAssistant({ partial: true });
         emitDraft(true);
         continue;
       }
@@ -994,7 +1333,13 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           record.resultPreview = "Cancelled before tool approval.";
           await persistAssistant({ partial: true });
           emitDraft(true);
-          return { assistantMessage, pausedReason: "aborted", budget: latestBudget };
+          return {
+            assistantMessage,
+            pausedReason: "aborted",
+            errorKind: "aborted",
+            triggeredSkillSlugs: [...triggeredSkillSlugs],
+            budget: latestBudget,
+          };
         }
 
         if (decision === "denied") {
@@ -1067,13 +1412,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         if (err instanceof TokenExpiredError) {
           record.status = "error";
           record.resultPreview = err.detail;
-          await persistAssistant({ partial: true, errorMessage: err.detail });
-          onTokenExpired?.();
-          return {
-            assistantMessage,
-            pausedReason: "token_expired",
-            budget: latestBudget,
-          };
+          return await buildErrorResult(err, latestBudget);
         }
 
         if (signal?.aborted || isAbortError(err)) {
@@ -1084,6 +1423,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           return {
             assistantMessage,
             pausedReason: "aborted",
+            errorKind: "aborted",
+            triggeredSkillSlugs: [...triggeredSkillSlugs],
             budget: latestBudget,
           };
         }
@@ -1117,6 +1458,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   return {
     assistantMessage,
     pausedReason: "max_steps",
+    triggeredSkillSlugs: [...triggeredSkillSlugs],
     budget: latestBudget,
   };
 }
