@@ -190,7 +190,11 @@ export function ZipImportModal({
               <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="rounded-md bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold uppercase text-indigo-800">
-                    {preview.scope === "workspace" ? "Full Workspace Backup" : "Single Room Archive"}
+                    {preview.scope === "workspace"
+                      ? "Full Workspace Backup"
+                      : preview.scope === "skill"
+                      ? "Skill Bundle Archive"
+                      : "Single Room Archive"}
                   </span>
                   <span className="font-mono text-[11px] text-slate-500">
                     schema v{preview.schemaVersion} &middot; {formatBytes(preview.totalUncompressedBytes)}
@@ -240,34 +244,123 @@ export function ZipImportModal({
               )}
 
               {/* Hardened Skills Opt-In Preview */}
-              {preview.skills.length > 0 && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50/60 p-4 text-xs">
-                  <div className="mb-2 flex items-center gap-1.5 font-semibold text-amber-950">
-                    <ShieldAlertIcon className="h-4 w-4 text-amber-700" />
-                    <span>
-                      Archive contains {preview.skills.length} Personal Skill
-                      {preview.skills.length === 1 ? "" : "s"}
-                    </span>
+              {preview.skills.length > 0 && (() => {
+                const skillsWithScripts = preview.skills.filter(
+                  (s) => (s.bundledScripts?.length ?? 0) > 0
+                );
+                const totalBundledScripts = skillsWithScripts.reduce(
+                  (sum, s) => sum + (s.bundledScripts?.length ?? 0),
+                  0
+                );
+                return (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50/60 p-4 text-xs">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-semibold text-amber-950">
+                      <span className="flex items-center gap-1.5">
+                        <ShieldAlertIcon className="h-4 w-4 text-amber-700" />
+                        <span>
+                          Archive contains {preview.skills.length} Personal Skill
+                          {preview.skills.length === 1 ? "" : "s"}
+                        </span>
+                      </span>
+                      {totalBundledScripts > 0 && (
+                        <span
+                          data-testid="zip-bundled-scripts-badge"
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950"
+                        >
+                          <AlertTriangleIcon className="h-3 w-3 text-amber-800" />
+                          <span>
+                            Bundled scripts/ detected ({totalBundledScripts})
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    {totalBundledScripts > 0 && (
+                      <div
+                        role="alert"
+                        data-testid="zip-bundled-scripts-warning"
+                        className="mb-3 flex items-start gap-2 rounded-lg border border-amber-400 bg-amber-100/90 px-3 py-2 text-[11px] text-amber-950"
+                      >
+                        <AlertTriangleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800" />
+                        <span>
+                          <strong>Security review required:</strong> One or more skills include
+                          bundled <code className="font-mono font-semibold">scripts/</code> files.
+                          Imported scripts never auto-execute and always obey your room&apos;s{" "}
+                          <code className="font-mono">run_python</code> approval policy. Inspect
+                          every script path below before enabling.
+                        </span>
+                      </div>
+                    )}
+
+                    <ul className="mb-3 space-y-2 rounded-lg bg-white p-2.5 text-[11px] ring-1 ring-amber-200">
+                      {preview.skills.map((s) => {
+                        const scripts = s.bundledScripts ?? [];
+                        return (
+                          <li key={s.slug} className="space-y-1 text-slate-700">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div>
+                                <span className="font-mono font-semibold text-slate-900">
+                                  {s.slug}
+                                </span>{" "}
+                                &mdash; {s.description || s.name}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {typeof s.fileCount === "number" && s.fileCount > 0 && (
+                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                    {s.fileCount} file{s.fileCount === 1 ? "" : "s"}
+                                  </span>
+                                )}
+                                {scripts.length > 0 && (
+                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 ring-1 ring-amber-300">
+                                    {scripts.length} script{scripts.length === 1 ? "" : "s"}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {scripts.length > 0 && (
+                              <ul className="mt-1 space-y-1 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5">
+                                {scripts.map((sc) => (
+                                  <li
+                                    key={sc.relativePath}
+                                    className="flex flex-wrap items-center justify-between gap-2 text-[10px]"
+                                  >
+                                    <code className="font-mono font-semibold text-amber-950">
+                                      {sc.relativePath}
+                                    </code>
+                                    {sc.executableInPyodide ? (
+                                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                                        Pure-Python (.py) · Pyodide sandbox
+                                      </span>
+                                    ) : (
+                                      <span className="rounded bg-rose-50 px-1.5 py-0.5 font-semibold text-rose-800 ring-1 ring-rose-200">
+                                        Unsupported shell/binary script · Not executable in v1 Pyodide
+                                      </span>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    <label className="flex cursor-pointer items-center gap-2 font-medium text-amber-950">
+                      <input
+                        type="checkbox"
+                        checked={enableSkills}
+                        onChange={(e) => setEnableSkills(e.target.checked)}
+                        className="rounded border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>
+                        I have reviewed these Skills
+                        {totalBundledScripts > 0 ? " (including all bundled scripts)" : ""} and
+                        want to import &amp; enable them
+                      </span>
+                    </label>
                   </div>
-                  <ul className="mb-3 space-y-1 rounded-lg bg-white p-2.5 text-[11px] ring-1 ring-amber-200">
-                    {preview.skills.map((s) => (
-                      <li key={s.slug} className="text-slate-700">
-                        <span className="font-mono font-semibold text-slate-900">{s.slug}</span>{" "}
-                        &mdash; {s.description || s.name}
-                      </li>
-                    ))}
-                  </ul>
-                  <label className="flex cursor-pointer items-center gap-2 font-medium text-amber-950">
-                    <input
-                      type="checkbox"
-                      checked={enableSkills}
-                      onChange={(e) => setEnableSkills(e.target.checked)}
-                      className="rounded border-amber-400 text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <span>I have reviewed these Skills and want to import &amp; enable them</span>
-                  </label>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Hardened Custom MCP Opt-In Preview */}
               {preview.customMcpServers.length > 0 && (

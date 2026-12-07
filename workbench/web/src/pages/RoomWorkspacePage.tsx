@@ -1,28 +1,52 @@
-import { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { ChatPane } from "../components/ChatPane";
 import {
   DocumentContextModal,
   type DocumentContextTarget,
 } from "../components/DocumentContextModal";
-import { FileTextIcon, FolderIcon } from "../components/Icons";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  CloseIcon,
+  FileTextIcon,
+  FolderIcon,
+  UploadIcon,
+} from "../components/Icons";
 import { RoomLeftRail } from "../components/RoomLeftRail";
 import { RoomSettingsDrawer } from "../components/RoomSettingsDrawer";
 import { useWorkbench } from "../context/WorkbenchContext";
-import type { Artifact, Chat, Citation, PinnedDoc, Room } from "../types/contracts";
+import { ingestUploadedFile } from "../storage/mediaPipeline";
+import type {
+  Artifact,
+  Chat,
+  Citation,
+  PdfIngestionProgress,
+  PinnedDoc,
+  Room,
+} from "../types/contracts";
 import { ArtifactViewerPane } from "../viewers/ArtifactViewerPane";
 
 interface LocationState {
   initialPrompt?: string;
+  openArtifactId?: string;
+}
+
+function dataTransferHasFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (dt.types && Array.from(dt.types).includes("Files")) return true;
+  return Boolean(dt.files && dt.files.length > 0);
 }
 
 export function RoomWorkspacePage() {
   const { roomId, chatId } = useParams<{ roomId: string; chatId?: string }>();
   const navigate = useNavigate();
   const location = useLocation();
-  const initialPrompt = (location.state as LocationState | null)?.initialPrompt;
+  const locationState = location.state as LocationState | null;
+  const initialPrompt = locationState?.initialPrompt;
+  const requestedOpenArtifactId = locationState?.openArtifactId;
 
-  const { repo, workspaceVersion, selectedModelId } = useWorkbench();
+  const { repo, searchManager, workspaceVersion, selectedModelId } = useWorkbench();
 
   const [room, setRoom] = useState<Room | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -41,6 +65,15 @@ export function RoomWorkspacePage() {
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [docContextTarget, setDocContextTarget] = useState<DocumentContextTarget | null>(null);
+
+  // Full-room drag-and-drop upload state
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [dropUploadingFile, setDropUploadingFile] = useState<string | null>(null);
+  const [dropProgress, setDropProgress] = useState<PdfIngestionProgress | null>(null);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
+  const [dropError, setDropError] = useState<string | null>(null);
+  const consumedOpenArtifactRef = useRef<string | undefined>(undefined);
 
   const refreshChats = useCallback(async () => {
     if (!roomId) return;
@@ -117,6 +150,129 @@ export function RoomWorkspacePage() {
   useEffect(() => {
     setAttachedArtifactIds(activeChat?.attachedArtifactIds ?? []);
   }, [activeChat?.id]);
+
+  // Open artifact automatically when jumped to from Global Command Palette (Cmd/Ctrl+K)
+  useEffect(() => {
+    if (
+      !requestedOpenArtifactId ||
+      consumedOpenArtifactRef.current === requestedOpenArtifactId ||
+      artifacts.length === 0
+    ) {
+      return;
+    }
+    const found = artifacts.find((a) => a.id === requestedOpenArtifactId);
+    if (found) {
+      consumedOpenArtifactRef.current = requestedOpenArtifactId;
+      setSelectedArtifact(found);
+      setViewerPage(1);
+      setViewerLineStart(undefined);
+      setViewerLineEnd(undefined);
+      setJumpNonce((n) => n + 1);
+      setViewerOpen(true);
+    }
+  }, [artifacts, requestedOpenArtifactId]);
+
+  const handleAttachArtifact = useCallback(
+    (artifactId: string) => {
+      setAttachedArtifactIds((prev) => {
+        if (prev.includes(artifactId)) return prev;
+        const next = [...prev, artifactId];
+        if (activeChat) {
+          void repo.updateChat(activeChat.id, { attachedArtifactIds: next }).catch(() => {});
+        }
+        return next;
+      });
+    },
+    [activeChat, repo]
+  );
+
+  function handleRoomDragEnter(e: React.DragEvent<HTMLDivElement>) {
+    if (!dataTransferHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  }
+
+  function handleRoomDragOver(e: React.DragEvent<HTMLDivElement>) {
+    if (!dataTransferHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!isDraggingFiles) {
+      setIsDraggingFiles(true);
+    }
+  }
+
+  function handleRoomDragLeave(e: React.DragEvent<HTMLDivElement>) {
+    if (!dataTransferHasFiles(e.dataTransfer) && dragDepthRef.current === 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  }
+
+  async function handleRoomDrop(e: React.DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+
+    if (!room) return;
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length === 0) return;
+
+    setDropError(null);
+    setDropNotice(null);
+
+    const addedArtifacts: Artifact[] = [];
+    const failedMessages: string[] = [];
+
+    for (const file of files) {
+      setDropUploadingFile(file.name);
+      setDropProgress({ stage: "reading", currentPage: 0, totalPages: 0 });
+      try {
+        const created = await ingestUploadedFile(repo, searchManager, {
+          roomId: room.id,
+          file,
+          onProgress: (p) => setDropProgress(p),
+        });
+        addedArtifacts.push(created);
+      } catch (err) {
+        failedMessages.push(
+          err instanceof Error ? `${file.name}: ${err.message}` : `Failed to upload ${file.name}`
+        );
+      }
+    }
+
+    setDropUploadingFile(null);
+    setDropProgress(null);
+
+    if (addedArtifacts.length > 0) {
+      await refreshArtifacts();
+      const addedIds = addedArtifacts.map((a) => a.id);
+      setAttachedArtifactIds((prev) => {
+        const next = Array.from(new Set([...prev, ...addedIds]));
+        if (activeChat) {
+          void repo.updateChat(activeChat.id, { attachedArtifactIds: next }).catch(() => {});
+        }
+        return next;
+      });
+      setDropNotice(
+        `Added & attached ${addedArtifacts.map((a) => a.name).join(", ")} to this chat.`
+      );
+      window.setTimeout(() => setDropNotice(null), 4000);
+    }
+
+    if (failedMessages.length > 0) {
+      setDropError(failedMessages.join(" · "));
+    }
+  }
+
+  function handleChatForked(forked: Chat) {
+    if (!room) return;
+    void refreshChats();
+    navigate(`/rooms/${room.id}/chats/${forked.id}`);
+  }
 
   async function handleNewChat(title = "New Chat"): Promise<Chat | null> {
     if (!roomId) return null;
@@ -298,7 +454,82 @@ export function RoomWorkspacePage() {
   );
 
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] flex-col overflow-hidden">
+    <div
+      className="relative flex h-[calc(100vh-3.5rem)] flex-col overflow-hidden"
+      onDragEnter={handleRoomDragEnter}
+      onDragOver={handleRoomDragOver}
+      onDragLeave={handleRoomDragLeave}
+      onDrop={(e) => void handleRoomDrop(e)}
+    >
+      {/* Full-Room Drag-and-Drop Overlay */}
+      {isDraggingFiles && (
+        <div
+          data-testid="room-drop-overlay"
+          className="pointer-events-none absolute inset-0 z-50 flex items-center justify-center bg-indigo-950/55 p-6 backdrop-blur-xs"
+        >
+          <div className="flex max-w-md flex-col items-center rounded-2xl border-2 border-dashed border-indigo-300 bg-white/95 px-8 py-7 text-center shadow-2xl">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+              <UploadIcon className="h-6 w-6" />
+            </div>
+            <p className="text-sm font-bold text-slate-900">
+              Drop files to add as Room Artifacts &amp; attach to this chat
+            </p>
+            <p className="mt-1 text-xs text-slate-600">
+              PDF, Markdown, HTML, CSV, JSON, Code, Logs, and Images — stored locally in OPFS &amp;
+              indexed for room search.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Non-blocking Drop Upload Status Banner */}
+      {(dropUploadingFile || dropNotice || dropError) && (
+        <div className="border-b border-slate-200 bg-white px-4 py-1.5 text-xs">
+          {dropUploadingFile && (
+            <div className="flex items-center gap-2 text-indigo-700">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-600" />
+              <span>
+                Ingesting <strong>{dropUploadingFile}</strong>
+                {dropProgress && dropProgress.totalPages > 0
+                  ? ` (${dropProgress.stage} p.${dropProgress.currentPage}/${dropProgress.totalPages})`
+                  : "..."}
+              </span>
+            </div>
+          )}
+          {dropNotice && !dropUploadingFile && (
+            <div className="flex items-center justify-between gap-2 text-emerald-700">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <CheckIcon className="h-3.5 w-3.5" />
+                <span>{dropNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setDropNotice(null)}
+                className="rounded p-0.5 hover:bg-emerald-50"
+                aria-label="Dismiss upload notice"
+              >
+                <CloseIcon className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+          {dropError && (
+            <div className="flex items-center justify-between gap-2 text-rose-700">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <AlertTriangleIcon className="h-3.5 w-3.5" />
+                <span>{dropError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setDropError(null)}
+                className="rounded p-0.5 hover:bg-rose-50"
+                aria-label="Dismiss upload error"
+              >
+                <CloseIcon className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {/* Compact mobile bar for drawers */}
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-3 py-2 text-xs lg:hidden">
         <button
@@ -336,8 +567,12 @@ export function RoomWorkspacePage() {
             attachedArtifactIds={attachedArtifactIds}
             initialPrompt={initialPrompt}
             onToggleAttachArtifact={handleToggleAttachArtifact}
+            onAttachArtifact={handleAttachArtifact}
+            onArtifactsChanged={() => void refreshArtifacts()}
             onClearAttachments={handleClearAttachments}
             onCreateFirstChat={handleNewChat}
+            onChatForked={handleChatForked}
+            onNewChat={() => void handleNewChat()}
             onRoomUpdated={(updated) => setRoom(updated)}
             onCitationClick={handleCitationClick}
             onArtifactProduced={handleArtifactProduced}

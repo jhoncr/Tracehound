@@ -73,22 +73,44 @@ vi.mock("../security/pyodideSandboxHost", () => ({
 vi.mock("../agent/mcpClient", () => ({
   WorkbenchMcpClient: vi.fn(),
 }));
+const runAgentTurnMock = vi.fn();
 vi.mock("../agent/agentLoop", () => ({
-  runAgentTurn: vi.fn(),
+  runAgentTurn: (...args: unknown[]) => runAgentTurnMock(...args),
   reconcileStaleApprovals: vi.fn(async () => 0),
+}));
+
+const ingestUploadedFileMock = vi.fn();
+vi.mock("../storage/mediaPipeline", () => ({
+  MEDIA_LIMITS: {
+    TEXT_MAX_BYTES: 10 * 1024 * 1024,
+    HTML_MAX_BYTES: 10 * 1024 * 1024,
+    PDF_MAX_BYTES: 50 * 1024 * 1024,
+    PDF_MAX_PAGES: 500,
+    IMAGE_MAX_BYTES: 15 * 1024 * 1024,
+    SCANNED_PDF_AVG_CHARS: 20,
+  },
+  detectArtifactKind: vi.fn(() => "image"),
+  ingestUploadedFile: (...args: unknown[]) => ingestUploadedFileMock(...args),
 }));
 
 const inspectZipMock = vi.fn();
 const importZipMock = vi.fn();
+const exportSkillBundleZipMock = vi.fn();
+const importSkillBundleMock = vi.fn();
 vi.mock("../storage/zipArchive", () => ({
+  SKILL_FILE_LIMITS: { MAX_FILE_BYTES: 1024 * 1024, MAX_BUNDLE_BYTES: 5 * 1024 * 1024 },
   exportRoomZip: vi.fn(),
   exportWorkspaceZip: vi.fn(),
+  exportSkillBundleZip: (...args: unknown[]) => exportSkillBundleZipMock(...args),
+  importSkillBundle: (...args: unknown[]) => importSkillBundleMock(...args),
   inspectZipArchive: (...args: unknown[]) => inspectZipMock(...args),
   importZipArchive: (...args: unknown[]) => importZipMock(...args),
 }));
 
 import { AppShell } from "../components/AppShell";
 import { ApprovalCard } from "../components/ApprovalCard";
+import { ChatPane } from "../components/ChatPane";
+import { CommandPalette } from "../components/CommandPalette";
 import { LogSnippetViewer } from "../components/LogSnippetViewer";
 import { OnboardingModal } from "../components/OnboardingModal";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -99,11 +121,19 @@ import {
   FALLBACK_CATALOG,
   FALLBACK_SEARCH_CAPABILITIES,
   WorkbenchContext,
+  WorkbenchProvider,
+  buildCatalogFallbackModels,
   mergeDiscoveredModels,
+  useWorkbench,
   type WorkbenchContextValue,
 } from "../context/WorkbenchContext";
+import { createDeviceLocalStore } from "../storage/deviceLocalStore";
+import { createWorkspaceRepository } from "../storage/indexedDbOpfsAdapter";
+import { GatewayClient } from "../api/gatewayClient";
+import { RoomWorkspacePage } from "../pages/RoomWorkspacePage";
 import { SearchPage } from "../pages/SearchPage";
-import type { Citation, PendingApproval } from "../types/contracts";
+import { SkillsMcpPage } from "../pages/SkillsMcpPage";
+import type { Artifact, Chat, Citation, Message, PendingApproval, Room } from "../types/contracts";
 import { computeLineDiff } from "../utils/diff";
 import { formatBytes, formatTokenCount } from "../utils/format";
 import { ArtifactDiffViewer } from "../viewers/ArtifactDiffViewer";
@@ -121,6 +151,13 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   copyClipboardMock.mockClear();
+  runAgentTurnMock.mockReset();
+  ingestUploadedFileMock.mockReset();
+  exportSkillBundleZipMock.mockReset();
+  importSkillBundleMock.mockReset();
+  if (!Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = vi.fn();
+  }
 });
 
 afterEach(async () => {
@@ -193,6 +230,8 @@ function createMockContext(overrides: Partial<WorkbenchContextValue> = {}): Work
     zipImportInitialFile: null,
     openZipImport: vi.fn(),
     closeZipImport: vi.fn(),
+    commandPaletteOpen: false,
+    setCommandPaletteOpen: vi.fn(),
     refreshBootstrap: vi.fn(async () => {}),
     refreshModels: vi.fn(async () => ({
       ok: true,
@@ -724,5 +763,918 @@ describe("ZipImportModal", () => {
       enableImportedMcpServers: false,
     });
     expect(container.textContent).toContain("Import Completed Successfully");
+  });
+
+  it("highlights bundled scripts/ with amber security warning distinguishing pure-Python vs shell scripts", async () => {
+    inspectZipMock.mockResolvedValue({
+      scope: "skill",
+      schemaVersion: 1,
+      roomCount: 0,
+      roomNames: [],
+      chatCount: 0,
+      artifactCount: 0,
+      pinnedDocCount: 0,
+      skills: [
+        {
+          slug: "ops-triage",
+          name: "Ops Triage",
+          description: "Automated triage bundle",
+          fileCount: 3,
+          bundledScripts: [
+            { relativePath: "scripts/parse_metrics.py", executableInPyodide: true },
+            { relativePath: "scripts/kubectl_dump.sh", executableInPyodide: false },
+          ],
+        },
+      ],
+      customMcpServers: [],
+      totalUncompressedBytes: 4096,
+      warnings: ["Skill 'ops-triage' contains bundled scripts/."],
+    });
+
+    const ctx = createMockContext();
+    const fakeZip = new File(["PK"], "ops-triage.zip", { type: "application/zip" });
+
+    await render(
+      <MemoryRouter>
+        <WorkbenchContext.Provider value={ctx}>
+          <ZipImportModal open={true} initialFile={fakeZip} onClose={vi.fn()} />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    expect(container.textContent).toContain("Skill Bundle Archive");
+    const badge = container.querySelector('[data-testid="zip-bundled-scripts-badge"]');
+    const warning = container.querySelector('[data-testid="zip-bundled-scripts-warning"]');
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toContain("Bundled scripts/ detected (2)");
+    expect(warning).not.toBeNull();
+    expect(container.textContent).toContain("scripts/parse_metrics.py");
+    expect(container.textContent).toContain("Pure-Python (.py)");
+    expect(container.textContent).toContain("scripts/kubectl_dump.sh");
+    expect(container.textContent).toContain("Unsupported shell/binary script");
+
+    const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox).not.toBeNull();
+    expect(checkbox.checked).toBe(false);
+  });
+});
+
+describe("supportsStreamUsage propagation", () => {
+  it("propagates supports_stream_usage defaults and model overrides onto DiscoveredModel", () => {
+    const catalog = {
+      ...FALLBACK_CATALOG,
+      models: {
+        default_capabilities: {
+          context_window: 32768,
+          default_max_tokens: 4096,
+          supports_vision: false,
+          supports_tools: false,
+          supports_reasoning: false,
+          supports_stream_usage: false,
+        },
+        overrides: [
+          {
+            id: "vllm-stream-usage",
+            display_name: "vLLM Stream Usage",
+            context_window: 65536,
+            default_max_tokens: 4096,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: true,
+            supports_stream_usage: true,
+            recommended: true,
+          },
+        ],
+      },
+    };
+
+    const merged = mergeDiscoveredModels(
+      [{ id: "vllm-stream-usage" }, { id: "legacy-vllm" }],
+      catalog
+    );
+    expect(merged[0].supportsStreamUsage).toBe(true);
+    expect(merged[1].supportsStreamUsage).toBe(false);
+
+    const fallback = buildCatalogFallbackModels(catalog);
+    expect(fallback[0].supportsStreamUsage).toBe(true);
+  });
+});
+
+describe("CommandPalette & Global Cmd/Ctrl+K Trigger", () => {
+  it("filters rooms, chats, artifacts, and skills and navigates with keyboard arrows & Enter", async () => {
+    const mockRooms: Room[] = [
+      {
+        id: "room-1",
+        name: "Qdrant Timeout RCA",
+        description: "Investigate vector search latency",
+        systemInstructions: "",
+        defaultSearchScope: [],
+        enabledSkillIds: [],
+        enabledMcpIds: [],
+        autoRunPython: false,
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+    ];
+    const mockChats: Chat[] = [
+      {
+        id: "chat-1",
+        roomId: "room-1",
+        title: "Pool tuning analysis",
+        attachedArtifactIds: [],
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+    ];
+    const mockArtifacts: Artifact[] = [
+      {
+        id: "art-1",
+        roomId: "room-1",
+        name: "timeout-trace.log",
+        mimeType: "text/plain",
+        kind: "log",
+        currentVersion: 1,
+        sha256: "abc",
+        sizeBytes: 512,
+        createdBy: "user",
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+    ];
+
+    const onClose = vi.fn();
+    const ctx = createMockContext({
+      repo: {
+        listRooms: vi.fn(async () => mockRooms),
+        listChats: vi.fn(async () => mockChats),
+        listArtifacts: vi.fn(async () => mockArtifacts),
+        listPersonalSkills: vi.fn(async () => [
+          {
+            id: "ps-1",
+            slug: "csv-profiler",
+            name: "CSV Profiler",
+            description: "Analyze CSV anomalies",
+            bodyMarkdown: "# CSV",
+            updatedAt: "2026-12-07T00:00:00Z",
+          },
+        ]),
+      } as unknown as WorkbenchContextValue["repo"],
+      catalog: {
+        ...FALLBACK_CATALOG,
+        skills: [
+          {
+            slug: "sre-postmortem",
+            name: "SRE Postmortem",
+            description: "Root cause template",
+            tags: ["sre"],
+            body_markdown: "# SRE",
+          },
+        ],
+      },
+    });
+
+    await render(
+      <MemoryRouter initialEntries={["/rooms"]}>
+        <WorkbenchContext.Provider value={ctx}>
+          <CommandPalette open={true} onClose={onClose} />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    expect(container.textContent).toContain("Qdrant Timeout RCA");
+    expect(container.textContent).toContain("timeout-trace.log");
+    expect(container.textContent).toContain("/sre-postmortem");
+    expect(container.textContent).toContain("/csv-profiler");
+
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+
+    // Filter to artifact
+    await act(async () => {
+      setNativeInputValue(input, "timeout-trace");
+    });
+    const options = Array.from(container.querySelectorAll('[role="option"]'));
+    expect(options.length).toBeGreaterThanOrEqual(2); // artifact + quick enterprise search
+    expect(options[0].textContent).toContain("timeout-trace.log");
+    expect(options[1].textContent).toContain("Search Enterprise Search");
+
+    // ArrowDown highlights Enterprise Search option; Escape closes palette
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(container.querySelectorAll('[role="option"]')[1].getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens CommandPalette from AppShell header button", async () => {
+    const setCommandPaletteOpen = vi.fn();
+    const ctx = createMockContext({ setCommandPaletteOpen });
+
+    await render(
+      <MemoryRouter initialEntries={["/rooms"]}>
+        <WorkbenchContext.Provider value={ctx}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/rooms" element={<div>Rooms Body</div>} />
+            </Route>
+          </Routes>
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    const btn = container.querySelector('button[aria-label="Open command palette"]') as HTMLButtonElement;
+    expect(btn).not.toBeNull();
+    expect(btn.textContent).toContain("⌘K");
+    await act(async () => {
+      btn.click();
+    });
+    expect(setCommandPaletteOpen).toHaveBeenCalledWith(true);
+  });
+
+  it("toggles commandPaletteOpen via global Cmd/Ctrl+K keyboard shortcut in WorkbenchProvider", async () => {
+    vi.mocked(createDeviceLocalStore).mockReturnValue({
+      getClientId: vi.fn(async () => "cid-1"),
+      getTabSessionId: vi.fn(() => "tab-1"),
+      getPreferences: vi.fn(async () => ({ ...DEFAULT_PREFERENCES })),
+      updatePreferences: vi.fn(async () => ({ ...DEFAULT_PREFERENCES })),
+      getToken: vi.fn(async () => null),
+      setToken: vi.fn(async () => {}),
+      deleteToken: vi.fn(async () => {}),
+      clearAllCredentials: vi.fn(async () => {}),
+      subscribeCredentialChanges: vi.fn(() => () => {}),
+      getRoomSearchIndex: vi.fn(async () => null),
+      setRoomSearchIndex: vi.fn(async () => {}),
+      deleteRoomSearchIndex: vi.fn(async () => {}),
+    });
+    vi.mocked(createWorkspaceRepository).mockReturnValue({
+      listRooms: vi.fn(async () => []),
+      getStorageHealth: vi.fn(async () => ({ ...DEFAULT_STORAGE_HEALTH })),
+      sweepOrphanBlobs: vi.fn(async () => 0),
+      subscribeChanges: vi.fn(() => () => {}),
+    } as unknown as WorkbenchContextValue["repo"]);
+    vi.mocked(GatewayClient).mockImplementation(
+      () =>
+        ({
+          getCatalog: vi.fn(async () => FALLBACK_CATALOG),
+          getSearchCapabilities: vi.fn(async () => FALLBACK_SEARCH_CAPABILITIES),
+        }) as unknown as GatewayClient
+    );
+
+    function PaletteProbe() {
+      const { commandPaletteOpen } = useWorkbench();
+      return <div data-testid="palette-state">{commandPaletteOpen ? "OPEN" : "CLOSED"}</div>;
+    }
+
+    await render(
+      <WorkbenchProvider>
+        <PaletteProbe />
+      </WorkbenchProvider>
+    );
+
+    expect(container.querySelector('[data-testid="palette-state"]')?.textContent).toBe("CLOSED");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="palette-state"]')?.textContent).toBe("OPEN");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="palette-state"]')?.textContent).toBe("CLOSED");
+  });
+});
+
+describe("ChatPane Power-User UX, /skill-name Autocomplete, Error Banners, Edit & Fork", () => {
+  const sampleRoom: Room = {
+    id: "room-1",
+    name: "SRE Room",
+    description: "",
+    systemInstructions: "",
+    defaultSearchScope: [],
+    enabledSkillIds: [],
+    enabledMcpIds: [],
+    autoRunPython: false,
+    createdAt: "2026-12-07T00:00:00Z",
+    updatedAt: "2026-12-07T00:00:00Z",
+  };
+
+  const sampleChat: Chat = {
+    id: "chat-1",
+    roomId: "room-1",
+    title: "Latency Chat",
+    attachedArtifactIds: ["art-1"],
+    createdAt: "2026-12-07T00:00:00Z",
+    updatedAt: "2026-12-07T00:00:00Z",
+  };
+
+  const sampleMessages: Message[] = [
+    {
+      id: "msg-1",
+      chatId: "chat-1",
+      seq: 1,
+      role: "user",
+      content: "Why did latency spike?",
+      citations: [],
+      toolCalls: [],
+      attachedArtifactIds: [],
+      producedArtifactIds: [],
+      createdAt: "2026-12-07T00:01:00Z",
+    },
+    {
+      id: "msg-2",
+      chatId: "chat-1",
+      seq: 2,
+      role: "assistant",
+      content: "Connection pool exhausted on port 6333.",
+      reasoningContent: "Examined logs and identified pool exhaustion.",
+      model: "Qwen/Qwen2.5-72B-Instruct",
+      citations: [],
+      toolCalls: [],
+      attachedArtifactIds: [],
+      producedArtifactIds: [],
+      createdAt: "2026-12-07T00:01:05Z",
+    },
+  ];
+
+  const sampleArtifact: Artifact = {
+    id: "art-1",
+    roomId: "room-1",
+    name: "service.log",
+    mimeType: "text/plain",
+    kind: "log",
+    currentVersion: 1,
+    sha256: "abc",
+    sizeBytes: 256,
+    createdBy: "user",
+    createdAt: "2026-12-07T00:00:00Z",
+    updatedAt: "2026-12-07T00:00:00Z",
+  };
+
+  it("filters and inserts /skill-name via composer autocomplete and renders Thinking panel", async () => {
+    const ctx = createMockContext({
+      hasLlmToken: true,
+      repo: {
+        listMessages: vi.fn(async () => sampleMessages),
+        listPersonalSkills: vi.fn(async () => [
+          {
+            id: "ps-1",
+            slug: "log-triage",
+            name: "Log Triage",
+            description: "Quick stack trace analyzer",
+            bodyMarkdown: "# Log Triage",
+            updatedAt: "2026-12-07T00:00:00Z",
+          },
+        ]),
+      } as unknown as WorkbenchContextValue["repo"],
+      catalog: {
+        ...FALLBACK_CATALOG,
+        skills: [
+          {
+            slug: "sre-postmortem",
+            name: "SRE Postmortem",
+            description: "Root cause template",
+            tags: [],
+            body_markdown: "# SRE",
+          },
+        ],
+      },
+    });
+
+    await render(
+      <MemoryRouter>
+        <WorkbenchContext.Provider value={ctx}>
+          <ChatPane
+            room={sampleRoom}
+            chat={sampleChat}
+            artifacts={[sampleArtifact]}
+            pins={[]}
+            attachedArtifactIds={[]}
+            onToggleAttachArtifact={vi.fn()}
+            onClearAttachments={vi.fn()}
+            onCreateFirstChat={vi.fn(async () => sampleChat)}
+            onRoomUpdated={vi.fn()}
+            onCitationClick={vi.fn()}
+            onArtifactProduced={vi.fn()}
+            onOpenArtifactById={vi.fn()}
+          />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    // Collapsible Thinking panel shows reasoningContent
+    const thinking = container.querySelector('[data-testid="thinking-panel"]');
+    expect(thinking).not.toBeNull();
+    expect(thinking?.textContent).toContain("Thinking");
+    expect(thinking?.textContent).toContain("Examined logs and identified pool exhaustion.");
+
+    // Type /sre in composer -> autocomplete dropdown opens and Enter inserts /sre-postmortem
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeInputValue(textarea, "/sre");
+    });
+
+    const listbox = container.querySelector('[aria-label="Skill slash autocomplete"]');
+    expect(listbox).not.toBeNull();
+    expect(listbox?.textContent).toContain("/sre-postmortem");
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(textarea.value).toBe("/sre-postmortem ");
+    expect(runAgentTurnMock).not.toHaveBeenCalled();
+  });
+
+  it("displays actionable 429 rate-limited countdown banner and 400 context-length recovery banner", async () => {
+    const onClearAttachments = vi.fn();
+    const onNewChat = vi.fn();
+
+    const ctx = createMockContext({
+      hasLlmToken: true,
+      repo: {
+        listMessages: vi.fn(async () => sampleMessages),
+        listPersonalSkills: vi.fn(async () => []),
+      } as unknown as WorkbenchContextValue["repo"],
+    });
+
+    await render(
+      <MemoryRouter>
+        <WorkbenchContext.Provider value={ctx}>
+          <ChatPane
+            room={sampleRoom}
+            chat={sampleChat}
+            artifacts={[sampleArtifact]}
+            pins={[]}
+            attachedArtifactIds={["art-1"]}
+            onToggleAttachArtifact={vi.fn()}
+            onClearAttachments={onClearAttachments}
+            onCreateFirstChat={vi.fn(async () => sampleChat)}
+            onNewChat={onNewChat}
+            onRoomUpdated={vi.fn()}
+            onCitationClick={vi.fn()}
+            onArtifactProduced={vi.fn()}
+            onOpenArtifactById={vi.fn()}
+          />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    // 1. Trigger 429 rate_limited result
+    runAgentTurnMock.mockResolvedValueOnce({
+      assistantMessage: sampleMessages[1],
+      pausedReason: "error",
+      errorKind: "rate_limited",
+      retryAfterSeconds: 18,
+      errorMessage: "Too many requests",
+      budget: { usedTokens: 1000, maxTokens: 32000, percent: 3, prunedToolOutputs: 0, droppedMessages: 0 },
+    });
+
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeInputValue(textarea, "Check metrics");
+    });
+    const sendBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Send"
+    );
+    await act(async () => {
+      sendBtn!.click();
+    });
+
+    const rateBanner = container.querySelector('[data-error-kind="rate_limited"]');
+    expect(rateBanner).not.toBeNull();
+    expect(rateBanner?.textContent).toContain("Rate limited — retry in 18s");
+
+    // 2. Trigger 400 context_length result
+    runAgentTurnMock.mockResolvedValueOnce({
+      assistantMessage: sampleMessages[1],
+      pausedReason: "error",
+      errorKind: "context_length",
+      errorMessage: "maximum context length exceeded",
+      budget: { usedTokens: 32000, maxTokens: 32000, percent: 100, prunedToolOutputs: 0, droppedMessages: 0 },
+    });
+
+    await act(async () => {
+      setNativeInputValue(textarea, "Analyze entire huge dump");
+    });
+    const sendBtn2 = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Send"
+    );
+    await act(async () => {
+      sendBtn2!.click();
+    });
+
+    const ctxBanner = container.querySelector('[data-error-kind="context_length"]');
+    expect(ctxBanner).not.toBeNull();
+    expect(ctxBanner?.textContent).toContain(
+      "Context window exceeded — trim older turns or detach an artifact"
+    );
+
+    const detachBtn = Array.from(ctxBanner!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Detach Artifacts")
+    );
+    const freshBtn = Array.from(ctxBanner!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Start Fresh Chat")
+    );
+    expect(detachBtn).toBeDefined();
+    expect(freshBtn).toBeDefined();
+
+    await act(async () => {
+      detachBtn!.click();
+      freshBtn!.click();
+    });
+    expect(onClearAttachments).toHaveBeenCalledTimes(1);
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports Edit & Regenerate (truncate + update + skipAppendUserMessage) and Fork Chat From Here", async () => {
+    const truncateMock = vi.fn(async () => 1);
+    const updateMessageMock = vi.fn(async () => ({ ...sampleMessages[0], content: "Edited prompt" }));
+    const forkedChat: Chat = { ...sampleChat, id: "chat-forked", title: "Latency Chat (Fork)" };
+    const forkChatMock = vi.fn(async () => forkedChat);
+    const onChatForked = vi.fn();
+
+    runAgentTurnMock.mockResolvedValue({
+      assistantMessage: sampleMessages[1],
+      budget: { usedTokens: 500, maxTokens: 32000, percent: 2, prunedToolOutputs: 0, droppedMessages: 0 },
+    });
+
+    const ctx = createMockContext({
+      hasLlmToken: true,
+      repo: {
+        listMessages: vi.fn(async () => sampleMessages),
+        listPersonalSkills: vi.fn(async () => []),
+        truncateChatMessagesAfter: truncateMock,
+        updateMessage: updateMessageMock,
+        forkChat: forkChatMock,
+      } as unknown as WorkbenchContextValue["repo"],
+    });
+
+    await render(
+      <MemoryRouter>
+        <WorkbenchContext.Provider value={ctx}>
+          <ChatPane
+            room={sampleRoom}
+            chat={sampleChat}
+            artifacts={[sampleArtifact]}
+            pins={[]}
+            attachedArtifactIds={[]}
+            onToggleAttachArtifact={vi.fn()}
+            onClearAttachments={vi.fn()}
+            onCreateFirstChat={vi.fn(async () => sampleChat)}
+            onChatForked={onChatForked}
+            onRoomUpdated={vi.fn()}
+            onCitationClick={vi.fn()}
+            onArtifactProduced={vi.fn()}
+            onOpenArtifactById={vi.fn()}
+          />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    // 1. Fork Chat From Here on assistant message (seq 2)
+    const forkBtns = Array.from(container.querySelectorAll('button[aria-label="Fork chat from here"]'));
+    expect(forkBtns.length).toBe(2);
+    await act(async () => {
+      (forkBtns[1] as HTMLButtonElement).click();
+    });
+    expect(forkChatMock).toHaveBeenCalledWith("chat-1", 2);
+    expect(onChatForked).toHaveBeenCalledWith(forkedChat);
+
+    // 2. Edit & Regenerate on user message (seq 1)
+    const editBtn = container.querySelector('button[aria-label="Edit message"]') as HTMLButtonElement;
+    expect(editBtn).not.toBeNull();
+    await act(async () => {
+      editBtn.click();
+    });
+
+    const editTextarea = container.querySelector(
+      'textarea[aria-label="Edit user message"]'
+    ) as HTMLTextAreaElement;
+    expect(editTextarea).not.toBeNull();
+    await act(async () => {
+      setNativeInputValue(editTextarea, "Edited prompt about Qdrant");
+    });
+
+    const saveRegenBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save & Regenerate")
+    );
+    expect(saveRegenBtn).toBeDefined();
+    await act(async () => {
+      saveRegenBtn!.click();
+    });
+
+    expect(truncateMock).toHaveBeenCalledWith("chat-1", 1);
+    expect(updateMessageMock).toHaveBeenCalledWith("msg-1", {
+      content: "Edited prompt about Qdrant",
+    });
+    expect(runAgentTurnMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userPrompt: "Edited prompt about Qdrant",
+        skipAppendUserMessage: true,
+      })
+    );
+  });
+
+  it("ingests clipboard pasted images as pasted-screenshot-<timestamp>.png and auto-attaches", async () => {
+    const onAttachArtifact = vi.fn();
+    const onArtifactsChanged = vi.fn();
+    ingestUploadedFileMock.mockResolvedValue({
+      ...sampleArtifact,
+      id: "art-img-1",
+      name: "pasted-screenshot-12345.png",
+      kind: "image",
+      mimeType: "image/png",
+    });
+
+    const ctx = createMockContext({
+      hasLlmToken: true,
+      repo: {
+        listMessages: vi.fn(async () => []),
+        listPersonalSkills: vi.fn(async () => []),
+      } as unknown as WorkbenchContextValue["repo"],
+    });
+
+    await render(
+      <MemoryRouter>
+        <WorkbenchContext.Provider value={ctx}>
+          <ChatPane
+            room={sampleRoom}
+            chat={sampleChat}
+            artifacts={[]}
+            pins={[]}
+            attachedArtifactIds={[]}
+            onToggleAttachArtifact={vi.fn()}
+            onAttachArtifact={onAttachArtifact}
+            onArtifactsChanged={onArtifactsChanged}
+            onClearAttachments={vi.fn()}
+            onCreateFirstChat={vi.fn(async () => sampleChat)}
+            onRoomUpdated={vi.fn()}
+            onCitationClick={vi.fn()}
+            onArtifactProduced={vi.fn()}
+            onOpenArtifactById={vi.fn()}
+          />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    const pngBlob = new Blob(["fake-png"], { type: "image/png" });
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: unknown;
+    };
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: {
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => pngBlob,
+          },
+        ],
+        files: [],
+      },
+    });
+
+    await act(async () => {
+      textarea.dispatchEvent(pasteEvent);
+    });
+
+    expect(ingestUploadedFileMock).toHaveBeenCalledTimes(1);
+    const callOpts = ingestUploadedFileMock.mock.calls[0][2] as { roomId: string; file: File };
+    expect(callOpts.roomId).toBe("room-1");
+    expect(callOpts.file.name).toMatch(/^pasted-screenshot-\d+\.png$/);
+    expect(onAttachArtifact).toHaveBeenCalledWith("art-img-1");
+    expect(onArtifactsChanged).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SkillsMcpPage Org Lazy Fetch & Personal Skill Bundles", () => {
+  it("lazily fetches Org SKILL.md, badges unsupported shell scripts, and manages personal skill bundles", async () => {
+    const getCatalogSkillFile = vi.fn(async (_slug: string, relPath: string) => ({
+      text:
+        relPath === "SKILL.md"
+          ? "---\nname: SRE Postmortem\nslug: sre-postmortem\ndescription: Postmortem\n---\n\n# Lazy Loaded Body"
+          : "# Reference Checklist",
+      contentType: "text/markdown",
+      bytes: new Uint8Array(),
+    }));
+    const listPersonalSkillFiles = vi.fn(async () => [
+      {
+        id: "psf-1",
+        skillId: "ps-1",
+        relativePath: "scripts/helper.py",
+        mimeType: "text/x-python",
+        sha256: "aaa",
+        sizeBytes: 120,
+        executableInPyodide: true,
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+      {
+        id: "psf-2",
+        skillId: "ps-1",
+        relativePath: "scripts/deploy.sh",
+        mimeType: "application/x-sh",
+        sha256: "bbb",
+        sizeBytes: 90,
+        executableInPyodide: false,
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+    ]);
+    const savePersonalSkillFile = vi.fn(async () => ({
+      id: "psf-3",
+      skillId: "ps-1",
+      relativePath: "references/guide.md",
+      mimeType: "text/markdown",
+      sha256: "ccc",
+      sizeBytes: 32,
+      executableInPyodide: false,
+      updatedAt: "2026-12-07T00:00:00Z",
+    }));
+
+    const ctx = createMockContext({
+      gateway: { getCatalogSkillFile } as unknown as WorkbenchContextValue["gateway"],
+      repo: {
+        listPersonalSkills: vi.fn(async () => [
+          {
+            id: "ps-1",
+            slug: "my-ops",
+            name: "My Ops Skill",
+            description: "Personal ops playbook",
+            bodyMarkdown: "---\nname: My Ops Skill\nslug: my-ops\ndescription: Personal ops\n---\n# Ops",
+            updatedAt: "2026-12-07T00:00:00Z",
+          },
+        ]),
+        listPersonalMcpServers: vi.fn(async () => []),
+        listPersonalSkillFiles,
+        savePersonalSkillFile,
+        deletePersonalSkillFile: vi.fn(async () => {}),
+      } as unknown as WorkbenchContextValue["repo"],
+      deviceStore: {
+        getToken: vi.fn(async () => null),
+      } as unknown as WorkbenchContextValue["deviceStore"],
+      catalog: {
+        ...FALLBACK_CATALOG,
+        skills: [
+          {
+            slug: "sre-postmortem",
+            name: "SRE Postmortem",
+            description: "Structured RCA",
+            tags: ["sre"],
+            body_markdown: "",
+            files: [
+              {
+                relative_path: "references/checklist.md",
+                size_bytes: 200,
+                mime_type: "text/markdown",
+                executable_in_pyodide: false,
+              },
+              {
+                relative_path: "scripts/kubectl.sh",
+                size_bytes: 150,
+                mime_type: "application/x-sh",
+                executable_in_pyodide: false,
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await render(
+      <MemoryRouter initialEntries={["/skills-mcp"]}>
+        <WorkbenchContext.Provider value={ctx}>
+          <SkillsMcpPage />
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    expect(getCatalogSkillFile).toHaveBeenCalledWith(
+      "sre-postmortem",
+      "SKILL.md",
+      expect.any(AbortSignal)
+    );
+    expect(container.textContent).toContain("Lazy Loaded Body");
+    expect(container.textContent).toContain("scripts/kubectl.sh");
+    expect(container.textContent).toContain(
+      "Not executable in v1 Pyodide — wrap behind an approved MCP server (v1) or enable K8sSandboxExecutor (Phase 4)"
+    );
+
+    // Switch to Personal Skill and verify bundled files manager + Import/Export buttons
+    const personalBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("my-ops")
+    );
+    expect(personalBtn).toBeDefined();
+    await act(async () => {
+      personalBtn!.click();
+    });
+
+    expect(listPersonalSkillFiles).toHaveBeenCalledWith("ps-1");
+    expect(container.textContent).toContain("scripts/helper.py");
+    expect(container.textContent).toContain("scripts/deploy.sh");
+    expect(container.textContent).toContain("Import Skill (.md / .zip)");
+    expect(container.textContent).toContain("Export Skill .zip");
+  });
+});
+
+describe("RoomWorkspacePage Full-Room Drag-and-Drop", () => {
+  it("shows full-room drop overlay on file drag and ingests + auto-attaches dropped files", async () => {
+    const room: Room = {
+      id: "room-dnd",
+      name: "Drop Room",
+      description: "",
+      systemInstructions: "",
+      defaultSearchScope: [],
+      enabledSkillIds: [],
+      enabledMcpIds: [],
+      autoRunPython: false,
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    };
+    const chat: Chat = {
+      id: "chat-dnd",
+      roomId: "room-dnd",
+      title: "Main Chat",
+      attachedArtifactIds: [],
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    };
+    const droppedArtifact: Artifact = {
+      id: "art-drop-1",
+      roomId: "room-dnd",
+      name: "metrics.csv",
+      mimeType: "text/csv",
+      kind: "csv",
+      currentVersion: 1,
+      sha256: "xyz",
+      sizeBytes: 64,
+      createdBy: "user",
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    };
+    const updateChatMock = vi.fn(async () => chat);
+    ingestUploadedFileMock.mockResolvedValue(droppedArtifact);
+
+    const ctx = createMockContext({
+      repo: {
+        getRoom: vi.fn(async () => room),
+        listChats: vi.fn(async () => [chat]),
+        listArtifacts: vi.fn(async () => [droppedArtifact]),
+        listPinnedDocs: vi.fn(async () => []),
+        listMessages: vi.fn(async () => []),
+        listPersonalSkills: vi.fn(async () => []),
+        updateChat: updateChatMock,
+      } as unknown as WorkbenchContextValue["repo"],
+    });
+
+    await render(
+      <MemoryRouter initialEntries={["/rooms/room-dnd/chats/chat-dnd"]}>
+        <WorkbenchContext.Provider value={ctx}>
+          <Routes>
+            <Route path="/rooms/:roomId/chats/:chatId" element={<RoomWorkspacePage />} />
+          </Routes>
+        </WorkbenchContext.Provider>
+      </MemoryRouter>
+    );
+
+    const workspaceRoot = container.firstElementChild as HTMLElement;
+    expect(workspaceRoot).not.toBeNull();
+
+    const csvFile = new File(["ts,ms\n1,42\n"], "metrics.csv", { type: "text/csv" });
+    const dragEnterEv = new Event("dragenter", { bubbles: true, cancelable: true });
+    Object.defineProperty(dragEnterEv, "dataTransfer", {
+      value: { types: ["Files"], files: [csvFile] },
+    });
+
+    await act(async () => {
+      workspaceRoot.dispatchEvent(dragEnterEv);
+    });
+
+    const overlay = container.querySelector('[data-testid="room-drop-overlay"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay?.textContent).toContain(
+      "Drop files to add as Room Artifacts & attach to this chat"
+    );
+
+    const dropEv = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEv, "dataTransfer", {
+      value: { types: ["Files"], files: [csvFile] },
+    });
+    await act(async () => {
+      workspaceRoot.dispatchEvent(dropEv);
+    });
+
+    expect(container.querySelector('[data-testid="room-drop-overlay"]')).toBeNull();
+    expect(ingestUploadedFileMock).toHaveBeenCalledWith(
+      ctx.repo,
+      ctx.searchManager,
+      expect.objectContaining({ roomId: "room-dnd", file: csvFile })
+    );
+    expect(updateChatMock).toHaveBeenCalledWith("chat-dnd", {
+      attachedArtifactIds: ["art-drop-1"],
+    });
   });
 });

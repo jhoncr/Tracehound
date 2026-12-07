@@ -44,6 +44,7 @@ export const FALLBACK_CATALOG: GatewayCatalogResponse = {
       supports_vision: false,
       supports_tools: false,
       supports_reasoning: false,
+      supports_stream_usage: false,
     },
     overrides: [],
   },
@@ -112,6 +113,7 @@ export function mergeDiscoveredModels(
       supportsVision: ov?.supports_vision ?? defaults.supports_vision,
       supportsTools: ov?.supports_tools ?? defaults.supports_tools,
       supportsReasoning: ov?.supports_reasoning ?? defaults.supports_reasoning,
+      supportsStreamUsage: ov?.supports_stream_usage ?? defaults.supports_stream_usage ?? false,
       recommended: Boolean(ov?.recommended),
       source: "gateway",
     });
@@ -126,6 +128,7 @@ export function mergeDiscoveredModels(
 }
 
 export function buildCatalogFallbackModels(catalog: GatewayCatalogResponse): DiscoveredModel[] {
+  const defaultStreamUsage = catalog.models.default_capabilities.supports_stream_usage ?? false;
   return catalog.models.overrides.map((ov) => ({
     id: ov.id,
     displayName: ov.display_name || ov.id,
@@ -134,6 +137,7 @@ export function buildCatalogFallbackModels(catalog: GatewayCatalogResponse): Dis
     supportsVision: ov.supports_vision,
     supportsTools: ov.supports_tools,
     supportsReasoning: ov.supports_reasoning,
+    supportsStreamUsage: ov.supports_stream_usage ?? defaultStreamUsage,
     recommended: Boolean(ov.recommended),
     source: "catalog",
   }));
@@ -265,7 +269,7 @@ export interface WorkbenchContextValue {
   workspaceVersion: number;
   lastSyncEvent: WorkspaceSyncEvent | null;
 
-  // Global modals
+  // Global modals & overlays
   onboardingOpen: boolean;
   openOnboarding: () => void;
   closeOnboarding: (dismissForFuture?: boolean) => Promise<void>;
@@ -273,6 +277,8 @@ export interface WorkbenchContextValue {
   zipImportInitialFile: File | null;
   openZipImport: (file?: File | null) => void;
   closeZipImport: () => void;
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
 
   // Actions
   refreshBootstrap: () => Promise<void>;
@@ -351,6 +357,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [zipImportOpen, setZipImportOpen] = useState(false);
   const [zipImportInitialFile, setZipImportInitialFile] = useState<File | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
@@ -541,6 +548,18 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
+  // Global Cmd/Ctrl + K shortcut for Command Palette
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, []);
+
   // Cross-tab workspace & credential sync
   useEffect(() => {
     const unsubWorkspace = repo.subscribeChanges((event) => {
@@ -728,6 +747,8 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       zipImportInitialFile,
       openZipImport,
       closeZipImport,
+      commandPaletteOpen,
+      setCommandPaletteOpen,
       refreshBootstrap,
       refreshModels,
       testLlmConnection,
@@ -772,6 +793,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       zipImportInitialFile,
       openZipImport,
       closeZipImport,
+      commandPaletteOpen,
       refreshBootstrap,
       refreshModels,
       testLlmConnection,
