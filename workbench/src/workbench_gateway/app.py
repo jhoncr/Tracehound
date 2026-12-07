@@ -232,6 +232,24 @@ def create_app(
     async def get_catalog() -> GatewayCatalogResponse:
         return active_catalog.to_public_response(cfg.mcp)
 
+    @app.get("/gw/catalog/skills/{slug}/{path:path}")
+    async def get_catalog_skill_file(
+        slug: str,
+        path: str,
+        request: Request,
+    ) -> Response:
+        raw_path = request.scope.get("raw_path")
+        data, media_type = active_catalog.get_skill_file(
+            slug,
+            path,
+            raw_path=raw_path if isinstance(raw_path, bytes) else None,
+        )
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.include_router(
         create_search_router(
             adapter=active_search,
@@ -324,11 +342,53 @@ def create_app(
             content={"detail": "SPA index.html not found.", "code": "SPA_NOT_BUILT"},
         )
 
-    @app.get("/", include_in_schema=False)
+    pyodide_prefix = cfg.security.pyodide_asset_prefix
+
+    @app.api_route(
+        f"{pyodide_prefix}{{asset_path:path}}",
+        methods=["GET", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    async def serve_pyodide_asset(asset_path: str, request: Request) -> Response:
+        if not static_root.is_dir():
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Static SPA assets not found.", "code": "SPA_NOT_BUILT"},
+            )
+        rel_prefix = pyodide_prefix.lstrip("/")
+        cleaned_asset = asset_path.lstrip("/")
+        if not cleaned_asset:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Asset not found.", "code": "NOT_FOUND"},
+            )
+        try:
+            pyodide_root = (static_root / rel_prefix).resolve()
+            candidate = (pyodide_root / cleaned_asset).resolve()
+        except OSError:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Not found", "code": "NOT_FOUND"},
+            )
+        if not candidate.is_relative_to(static_root) or not candidate.is_relative_to(pyodide_root):
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Not found", "code": "NOT_FOUND"},
+            )
+        if not candidate.is_file():
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Asset not found.", "code": "NOT_FOUND"},
+            )
+        if request.method.upper() == "OPTIONS":
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return FileResponse(candidate)
+
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_spa_root() -> Response:
         return _serve_static_or_spa("")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_spa_fallback(full_path: str) -> Response:
         return _serve_static_or_spa(full_path)
 

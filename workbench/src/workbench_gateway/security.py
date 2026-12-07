@@ -667,7 +667,7 @@ def classify_route_group(path: str) -> str:
         return "mcp_catalog"
     if path == "/gw/mcp/proxy":
         return "mcp_proxy"
-    if path == "/gw/catalog":
+    if path == "/gw/catalog" or path.startswith("/gw/catalog/"):
         return "catalog"
     if path.startswith("/gw"):
         return "gw_other"
@@ -802,16 +802,17 @@ class GatewaySecurityHeadersMiddleware:
         method = str(scope.get("method", "GET")).upper()
         scope.setdefault("state", {})["request_id"] = request_id
 
-        is_pyodide_sandbox = path == PYODIDE_SANDBOX_PATH
-        is_pyodide_static_asset = path.startswith(self._pyodide_prefix) and method in (
-            "GET",
-            "HEAD",
-        )
         is_gateway_or_ops = (
             path == "/gw"
             or path.startswith("/gw/")
             or path.startswith("/health/")
             or path == "/metrics"
+        )
+        is_pyodide_sandbox = path == PYODIDE_SANDBOX_PATH
+        is_pyodide_static_asset = (
+            not is_gateway_or_ops
+            and path.startswith(self._pyodide_prefix)
+            and method in ("GET", "HEAD", "OPTIONS")
         )
         is_immutable_asset = path.startswith("/assets/")
         pyodide_csp_bytes: bytes | None = None
@@ -877,7 +878,7 @@ class GatewaySecurityHeadersMiddleware:
                     _set(b"content-security-policy", self._spa_csp, overwrite=True)
                     if is_gateway_or_ops:
                         _set(b"cache-control", b"no-store", overwrite=True)
-                    elif is_immutable_asset and 200 <= status_code < 300:
+                    elif (is_immutable_asset or is_pyodide_static_asset) and 200 <= status_code < 300:
                         _set(
                             b"cache-control",
                             b"public, max-age=31536000, immutable",
@@ -885,10 +886,17 @@ class GatewaySecurityHeadersMiddleware:
                         )
                         # Read-only immutable Pyodide WASM/wheel files are fetched from the
                         # opaque null-origin sandboxed iframe (which sends Origin: null).
-                        # Never emit ACAO on /gw/* or HTML routes.
+                        # Never emit ACAO on /gw/*, /health/*, /metrics, or SPA HTML routes.
                         if is_pyodide_static_asset:
                             _set(b"access-control-allow-origin", b"*", overwrite=True)
                             _set(b"cross-origin-resource-policy", b"cross-origin", overwrite=True)
+                            if method == "OPTIONS":
+                                _set(
+                                    b"access-control-allow-methods",
+                                    b"GET, HEAD, OPTIONS",
+                                    overwrite=True,
+                                )
+                                _set(b"access-control-max-age", b"86400", overwrite=True)
 
                 message = {**message, "headers": out_headers}
             await send(message)

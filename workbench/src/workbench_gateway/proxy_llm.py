@@ -62,14 +62,31 @@ def build_llm_httpx_client(
 
 
 def _sanitize_error_body(raw_body: bytes, secret_auth: str | None) -> bytes:
-    if not raw_body or not secret_auth:
+    if not raw_body:
         return raw_body
     try:
         text = raw_body.decode("utf-8")
     except UnicodeDecodeError:
         return raw_body
-    cleaned = sanitize_error_detail(text, secrets=(secret_auth,))
+    secrets = (secret_auth,) if secret_auth else ()
+    cleaned = sanitize_error_detail(text, secrets=secrets)
     return cleaned.encode("utf-8")
+
+
+def _build_llm_response_headers(
+    upstream_headers: httpx.Headers,
+    status_code: int,
+) -> dict[str, str]:
+    headers: dict[str, str] = {"Cache-Control": "no-store"}
+    if status_code in (429, 503):
+        retry_after_raw = upstream_headers.get("retry-after")
+        if retry_after_raw is not None:
+            cleaned = "".join(
+                ch for ch in retry_after_raw if ord(ch) >= 32 and ord(ch) != 127
+            ).strip()
+            if cleaned:
+                headers["Retry-After"] = cleaned[:128]
+    return headers
 
 
 def create_llm_router(
@@ -118,7 +135,7 @@ def create_llm_router(
             content=body,
             status_code=resp.status_code,
             media_type=media_type,
-            headers={"Cache-Control": "no-store"},
+            headers=_build_llm_response_headers(resp.headers, resp.status_code),
         )
 
     @router.post("/chat/completions", response_model=None)
@@ -216,7 +233,9 @@ def create_llm_router(
             content=resp_body,
             status_code=upstream_resp.status_code,
             media_type=content_type,
-            headers={"Cache-Control": "no-store"},
+            headers=_build_llm_response_headers(
+                upstream_resp.headers, upstream_resp.status_code
+            ),
         )
 
     return router
