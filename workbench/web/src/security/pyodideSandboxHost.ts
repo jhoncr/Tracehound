@@ -19,8 +19,11 @@ import type {
   ExecOutputFile,
   ExecRequest,
   ExecResult,
+  ExecSkillScriptFile,
   ExecutionProvider,
 } from "../types/contracts";
+
+export const SKILL_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export const MAX_INPUT_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_OUTPUT_FILES = 20;
@@ -89,6 +92,57 @@ export function sanitizeWorkspaceFilename(rawName: string): string {
   return parts.length > 0 ? parts.join("_") : "file";
 }
 
+/**
+ * Validates a skill slug for mounting under `/workspace/skills/<slug>/scripts/`.
+ */
+export function validateSkillSlug(slug: string): string {
+  if (typeof slug !== "string" || !SKILL_SLUG_PATTERN.test(slug)) {
+    throw new Error(
+      `Invalid skill slug "${String(slug)}": must match ${SKILL_SLUG_PATTERN.source}.`
+    );
+  }
+  return slug;
+}
+
+/**
+ * Strictly validates a canonical relative path for a Pyodide skill script.
+ * Must reside under `scripts/`, end with `.py`, and reject traversal, absolute
+ * paths, backslashes, NUL/control bytes, Windows drive prefixes, and dot-segments.
+ */
+export function validateSkillScriptRelativePath(relativePath: string): string {
+  if (typeof relativePath !== "string" || !relativePath.trim()) {
+    throw new Error("Skill script relativePath must be a non-empty string.");
+  }
+  const raw = relativePath;
+  if (raw !== raw.trim()) {
+    throw new Error(`Invalid skill script path "${raw}": leading/trailing whitespace is not allowed.`);
+  }
+  if (raw.includes("\\") || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error(`Invalid skill script path "${raw}": backslashes and control/NUL bytes are not allowed.`);
+  }
+  if (raw.startsWith("/") || raw.endsWith("/") || /^[a-zA-Z]:/.test(raw)) {
+    throw new Error(`Invalid skill script path "${raw}": absolute and drive-letter paths are not allowed.`);
+  }
+  const segments = raw.split("/");
+  if (segments.length < 2 || segments[0] !== "scripts") {
+    throw new Error(`Invalid skill script path "${raw}": must be under scripts/.`);
+  }
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      throw new Error(`Invalid skill script path "${raw}": traversal and hidden dot-segments are not allowed.`);
+    }
+    const lower = seg.toLowerCase();
+    if (lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c")) {
+      throw new Error(`Invalid skill script path "${raw}": encoded traversal characters are not allowed.`);
+    }
+  }
+  const filename = segments[segments.length - 1];
+  if (!filename.toLowerCase().endsWith(".py")) {
+    throw new Error(`Unsupported skill script "${raw}": only pure-Python scripts/*.py can be mounted in Pyodide.`);
+  }
+  return segments.join("/");
+}
+
 export function resolvePyodideBaseUrl(rawBaseUrl: string): string {
   const trimmed = (rawBaseUrl || DEFAULT_PYODIDE_BASE_URL).trim();
   const origin =
@@ -128,6 +182,201 @@ export function buildPyodideSandboxCsp(pyodideBaseUrl: string): string {
 }
 
 /**
+ * Builds the standalone JS source for the `blob:` Pyodide Web Worker running
+ * inside the null-origin sandboxed iframe.
+ */
+export function buildPyodideWorkerSource(): string {
+  return [
+    '"use strict";',
+    `var MAX_OUTPUT_FILES = ${MAX_OUTPUT_FILES};`,
+    `var MAX_OUTPUT_FILE_BYTES = ${MAX_OUTPUT_FILE_BYTES};`,
+    "var pyodide = null;",
+    "var activeExecId = null;",
+    "var sessionNamespace = null;",
+    "var loadedPackages = [];",
+    "function hasUnsafePathChars(s) {",
+    "  for (var i = 0; i < s.length; i++) {",
+    "    var code = s.charCodeAt(i);",
+    "    if (code === 92 || code < 32 || code === 127) return true;",
+    "  }",
+    "  return false;",
+    "}",
+    "function isValidSkillSlug(slug) {",
+    '  return typeof slug === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug);',
+    "}",
+    "function isValidSkillScriptPath(rel) {",
+    '  if (typeof rel !== "string" || !rel || hasUnsafePathChars(rel)) return false;',
+    '  if (rel.startsWith("/") || rel.endsWith("/") || /^[a-zA-Z]:/.test(rel)) return false;',
+    '  var parts = rel.split("/");',
+    '  if (parts.length < 2 || parts[0] !== "scripts") return false;',
+    "  for (var i = 0; i < parts.length; i++) {",
+    "    var seg = parts[i];",
+    '    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) return false;',
+    "    var lower = seg.toLowerCase();",
+    '    if (lower.indexOf("%2e") !== -1 || lower.indexOf("%2f") !== -1 || lower.indexOf("%5c") !== -1) return false;',
+    "  }",
+    '  return parts[parts.length - 1].toLowerCase().endsWith(".py");',
+    "}",
+    "function makeWritableTree(FS, dir) {",
+    "  try { FS.chmod(dir, 0o755); } catch (_e) {}",
+    "  try {",
+    "    var entries = FS.readdir(dir);",
+    "    for (var i = 0; i < entries.length; i++) {",
+    "      var n = entries[i];",
+    '      if (n === "." || n === "..") continue;',
+    '      var p = dir + "/" + n;',
+    "      var st = FS.stat(p);",
+    "      if (FS.isDir(st.mode)) { makeWritableTree(FS, p); } else { try { FS.chmod(p, 0o644); } catch (_e2) {} }",
+    "    }",
+    "  } catch (_e) {}",
+    "}",
+    "function clearDir(FS, dir) {",
+    "  makeWritableTree(FS, dir);",
+    "  try {",
+    "    var entries = FS.readdir(dir);",
+    "    for (var i = 0; i < entries.length; i++) {",
+    "      var n = entries[i];",
+    '      if (n === "." || n === "..") continue;',
+    '      var p = dir + "/" + n;',
+    "      var st = FS.stat(p);",
+    "      if (FS.isDir(st.mode)) { clearDir(FS, p); FS.rmdir(p); } else { FS.unlink(p); }",
+    "    }",
+    "  } catch (_e) {}",
+    "}",
+    "function mountSkillScriptsReadOnly(FS, scripts) {",
+    '  clearDir(FS, "/workspace/skills");',
+    '  FS.mkdirTree("/workspace/skills");',
+    '  try { FS.chmod("/workspace/skills", 0o755); } catch (_e) {}',
+    "  var writtenFiles = [];",
+    "  var dirSet = Object.create(null);",
+    '  dirSet["/workspace/skills"] = true;',
+    "  for (var i = 0; i < scripts.length; i++) {",
+    "    var item = scripts[i];",
+    "    if (!item || !isValidSkillSlug(item.slug) || !isValidSkillScriptPath(item.relativePath)) {",
+    '      throw new Error("Invalid skill script metadata rejected by sandbox.");',
+    "    }",
+    '    var fullPath = "/workspace/skills/" + item.slug + "/" + item.relativePath;',
+    '    var parentDir = fullPath.slice(0, fullPath.lastIndexOf("/"));',
+    "    FS.mkdirTree(parentDir);",
+    '    var parts = parentDir.split("/").filter(Boolean);',
+    '    var cur = "";',
+    "    for (var p = 0; p < parts.length; p++) {",
+    '      cur += "/" + parts[p];',
+    '      if (cur.indexOf("/workspace/skills") === 0) dirSet[cur] = true;',
+    "    }",
+    "    FS.writeFile(fullPath, new Uint8Array(item.data));",
+    "    writtenFiles.push(fullPath);",
+    "  }",
+    "  for (var f = 0; f < writtenFiles.length; f++) { FS.chmod(writtenFiles[f], 0o444); }",
+    "  var dirs = Object.keys(dirSet).sort(function (a, b) { return b.length - a.length; });",
+    "  for (var d = 0; d < dirs.length; d++) { FS.chmod(dirs[d], 0o555); }",
+    "}",
+    "function collectOutputs(FS, base, prefix, out, warnings) {",
+    "  var entries = [];",
+    "  try { entries = FS.readdir(base); } catch (_e) { return; }",
+    "  for (var i = 0; i < entries.length; i++) {",
+    "    var n = entries[i];",
+    '    if (n === "." || n === "..") continue;',
+    '    var p = base + "/" + n;',
+    '    var rel = prefix ? (prefix + "/" + n) : n;',
+    "    var st = FS.stat(p);",
+    "    if (FS.isDir(st.mode)) { collectOutputs(FS, p, rel, out, warnings); continue; }",
+    '    if (out.length >= MAX_OUTPUT_FILES) { warnings.push("Output file limit reached; skipped " + rel); continue; }',
+    '    if (st.size > MAX_OUTPUT_FILE_BYTES) { warnings.push("Output file " + rel + " exceeds 25 MB limit; skipped."); continue; }',
+    "    var bytes = FS.readFile(p);",
+    "    var copy = new Uint8Array(bytes.byteLength);",
+    "    copy.set(bytes);",
+    "    out.push({ name: rel, data: copy.buffer });",
+    "  }",
+    "}",
+    "self.onmessage = async function (ev) {",
+    "  var m = ev.data;",
+    "  if (!m) return;",
+    '  if (m.type === "init") {',
+    "    try {",
+    '      importScripts(m.pyodideBaseUrl + "pyodide.js");',
+    "      pyodide = await loadPyodide({",
+    "        indexURL: m.pyodideBaseUrl,",
+    '        stdout: function (line) { if (activeExecId) self.postMessage({ type: "output", execId: activeExecId, stream: "stdout", text: line + "\\n" }); },',
+    '        stderr: function (line) { if (activeExecId) self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: line + "\\n" }); }',
+    "      });",
+    '      pyodide.FS.mkdirTree("/workspace/inputs");',
+    '      pyodide.FS.mkdirTree("/workspace/outputs");',
+    '      pyodide.FS.mkdirTree("/workspace/skills");',
+    "      var bootstrap = [",
+    '        "import os, sys, types",',
+    "        \"os.environ['MPLBACKEND'] = 'Agg'\",",
+    "        \"os.makedirs('/workspace/inputs', exist_ok=True)\",",
+    "        \"os.makedirs('/workspace/outputs', exist_ok=True)\",",
+    "        \"os.makedirs('/workspace/skills', exist_ok=True)\",",
+    "        \"_m = types.ModuleType('micropip')\",",
+    "        \"def _deny(*a, **k): raise RuntimeError('micropip network downloads are disabled.')\",",
+    '        "_m.install = _deny",',
+    '        "_m.uninstall = _deny",',
+    '        "_m.list = lambda: {}",',
+    "        \"sys.modules['micropip'] = _m\",",
+    '        "try:",',
+    '        "    import pyodide.http as _phttp",',
+    "        \"    def _deny_http(*a, **k): raise RuntimeError('Outbound network access is disabled in the isolated sandbox.')\",",
+    '        "    _phttp.open_url = _deny_http",',
+    '        "    _phttp.pyfetch = _deny_http",',
+    '        "except Exception:",',
+    '        "    pass"',
+    '      ].join("\\n");',
+    "      await pyodide.runPythonAsync(bootstrap);",
+    "      var pkgs = m.prebundledPackages || [];",
+    "      for (var i = 0; i < pkgs.length; i++) { try { await pyodide.loadPackage(pkgs[i]); loadedPackages.push(pkgs[i]); } catch (_e) {} }",
+    '      sessionNamespace = pyodide.globals.get("dict")();',
+    '      self.postMessage({ type: "ready", loadedPackages: loadedPackages });',
+    "    } catch (e) {",
+    '      self.postMessage({ type: "init-error", error: String(e && e.message ? e.message : e) });',
+    "    }",
+    "    return;",
+    "  }",
+    '  if (m.type === "reset") {',
+    "    if (pyodide) {",
+    "      if (sessionNamespace && sessionNamespace.destroy) sessionNamespace.destroy();",
+    '      sessionNamespace = pyodide.globals.get("dict")();',
+    '      clearDir(pyodide.FS, "/workspace/inputs");',
+    '      clearDir(pyodide.FS, "/workspace/outputs");',
+    '      clearDir(pyodide.FS, "/workspace/skills");',
+    "    }",
+    '    self.postMessage({ type: "reset-done", resetId: m.resetId });',
+    "    return;",
+    "  }",
+    '  if (m.type === "exec") {',
+    "    activeExecId = m.execId;",
+    "    var exitCode = 0;",
+    "    var outputFiles = [];",
+    "    var warnings = [];",
+    "    try {",
+    "      if (m.resetNamespace) {",
+    "        if (sessionNamespace && sessionNamespace.destroy) sessionNamespace.destroy();",
+    '        sessionNamespace = pyodide.globals.get("dict")();',
+    "      }",
+    '      clearDir(pyodide.FS, "/workspace/inputs");',
+    '      clearDir(pyodide.FS, "/workspace/outputs");',
+    "      var inputs = m.inputFiles || [];",
+    "      for (var j = 0; j < inputs.length; j++) {",
+    '        pyodide.FS.writeFile("/workspace/inputs/" + inputs[j].name, new Uint8Array(inputs[j].data));',
+    "      }",
+    "      var skillScripts = Array.isArray(m.skillScripts) ? m.skillScripts : [];",
+    "      mountSkillScriptsReadOnly(pyodide.FS, skillScripts);",
+    '      await pyodide.runPythonAsync(String(m.code || ""), { globals: sessionNamespace });',
+    "    } catch (e) {",
+    "      exitCode = 1;",
+    '      self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: String(e && e.message ? e.message : e) + "\\n" });',
+    "    }",
+    '    if (pyodide) collectOutputs(pyodide.FS, "/workspace/outputs", "", outputFiles, warnings);',
+    '    for (var w = 0; w < warnings.length; w++) self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: warnings[w] + "\\n" });',
+    '    self.postMessage({ type: "result", execId: activeExecId, exitCode: exitCode, outputFiles: outputFiles }, outputFiles.map(function (f) { return f.data; }));',
+    "    activeExecId = null;",
+    "  }",
+    "};",
+  ].join("\n");
+}
+
+/**
  * Builds a complete byte-0 CSP `srcDoc` document for the null-origin Pyodide
  * iframe, binding `script-src` and `connect-src` exclusively to `pyodideBaseUrl`.
  */
@@ -135,6 +384,7 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
   const csp = buildPyodideSandboxCsp(pyodideBaseUrl);
   const resolvedBase = resolvePyodideBaseUrl(pyodideBaseUrl);
   const escapedBase = JSON.stringify(resolvedBase);
+  const escapedWorkerSource = JSON.stringify(buildPyodideWorkerSource());
 
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>AI Workbench Isolated Pyodide Sandbox</title>
@@ -142,9 +392,8 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
 (function () {
   "use strict";
   var ALLOWED_BASE = ${escapedBase};
+  var WORKER_SOURCE = ${escapedWorkerSource};
   var MAX_INPUT_TOTAL_BYTES = ${MAX_INPUT_TOTAL_BYTES};
-  var MAX_OUTPUT_FILES = ${MAX_OUTPUT_FILES};
-  var MAX_OUTPUT_FILE_BYTES = ${MAX_OUTPUT_FILE_BYTES};
   var sessionToken = null;
   var worker = null;
   var workerUrl = null;
@@ -160,106 +409,30 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
     }
   }
 
-  function buildWorkerSource() {
-    return [
-      '"use strict";',
-      'var MAX_OUTPUT_FILES = ' + MAX_OUTPUT_FILES + ';',
-      'var MAX_OUTPUT_FILE_BYTES = ' + MAX_OUTPUT_FILE_BYTES + ';',
-      'var pyodide = null;',
-      'var activeExecId = null;',
-      'var sessionNamespace = null;',
-      'var loadedPackages = [];',
-      'function clearDir(FS, dir) {',
-      '  try {',
-      '    var entries = FS.readdir(dir);',
-      '    for (var i = 0; i < entries.length; i++) {',
-      '      var n = entries[i];',
-      '      if (n === "." || n === "..") continue;',
-      '      var p = dir + "/" + n;',
-      '      var st = FS.stat(p);',
-      '      if (FS.isDir(st.mode)) { clearDir(FS, p); FS.rmdir(p); } else { FS.unlink(p); }',
-      '    }',
-      '  } catch (_e) {}',
-      '}',
-      'function collectOutputs(FS, base, prefix, out, warnings) {',
-      '  var entries = [];',
-      '  try { entries = FS.readdir(base); } catch (_e) { return; }',
-      '  for (var i = 0; i < entries.length; i++) {',
-      '    var n = entries[i];',
-      '    if (n === "." || n === "..") continue;',
-      '    var p = base + "/" + n;',
-      '    var rel = prefix ? (prefix + "/" + n) : n;',
-      '    var st = FS.stat(p);',
-      '    if (FS.isDir(st.mode)) { collectOutputs(FS, p, rel, out, warnings); continue; }',
-      '    if (out.length >= MAX_OUTPUT_FILES) { warnings.push("Output file limit reached; skipped " + rel); continue; }',
-      '    if (st.size > MAX_OUTPUT_FILE_BYTES) { warnings.push("Output file " + rel + " exceeds 25 MB limit; skipped."); continue; }',
-      '    var bytes = FS.readFile(p);',
-      '    var copy = new Uint8Array(bytes.byteLength);',
-      '    copy.set(bytes);',
-      '    out.push({ name: rel, data: copy.buffer });',
-      '  }',
-      '}',
-      'self.onmessage = async function (ev) {',
-      '  var m = ev.data;',
-      '  if (!m) return;',
-      '  if (m.type === "init") {',
-      '    try {',
-      '      importScripts(m.pyodideBaseUrl + "pyodide.js");',
-      '      pyodide = await loadPyodide({',
-      '        indexURL: m.pyodideBaseUrl,',
-      '        stdout: function (line) { if (activeExecId) self.postMessage({ type: "output", execId: activeExecId, stream: "stdout", text: line + "\\n" }); },',
-      '        stderr: function (line) { if (activeExecId) self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: line + "\\n" }); }',
-      '      });',
-      '      pyodide.FS.mkdirTree("/workspace/inputs");',
-      '      pyodide.FS.mkdirTree("/workspace/outputs");',
-      '      await pyodide.runPythonAsync("import os, sys, types\\nos.environ[\'MPLBACKEND\'] = \'Agg\'\\n_m = types.ModuleType(\'micropip\')\\ndef _deny(*a, **k): raise RuntimeError(\'micropip network downloads are disabled.\')\\n_m.install = _deny\\n_m.uninstall = _deny\\n_m.list = lambda: {}\\nsys.modules[\'micropip\'] = _m\\n");',
-      '      var pkgs = m.prebundledPackages || [];',
-      '      for (var i = 0; i < pkgs.length; i++) { try { await pyodide.loadPackage(pkgs[i]); loadedPackages.push(pkgs[i]); } catch (_e) {} }',
-      '      sessionNamespace = pyodide.globals.get("dict")();',
-      '      self.postMessage({ type: "ready", loadedPackages: loadedPackages });',
-      '    } catch (e) {',
-      '      self.postMessage({ type: "init-error", error: String(e && e.message ? e.message : e) });',
-      '    }',
-      '    return;',
-      '  }',
-      '  if (m.type === "reset") {',
-      '    if (pyodide) {',
-      '      if (sessionNamespace && sessionNamespace.destroy) sessionNamespace.destroy();',
-      '      sessionNamespace = pyodide.globals.get("dict")();',
-      '      clearDir(pyodide.FS, "/workspace/inputs");',
-      '      clearDir(pyodide.FS, "/workspace/outputs");',
-      '    }',
-      '    self.postMessage({ type: "reset-done", resetId: m.resetId });',
-      '    return;',
-      '  }',
-      '  if (m.type === "exec") {',
-      '    activeExecId = m.execId;',
-      '    var exitCode = 0;',
-      '    var outputFiles = [];',
-      '    var warnings = [];',
-      '    try {',
-      '      if (m.resetNamespace) {',
-      '        if (sessionNamespace && sessionNamespace.destroy) sessionNamespace.destroy();',
-      '        sessionNamespace = pyodide.globals.get("dict")();',
-      '      }',
-      '      clearDir(pyodide.FS, "/workspace/inputs");',
-      '      clearDir(pyodide.FS, "/workspace/outputs");',
-      '      var inputs = m.inputFiles || [];',
-      '      for (var j = 0; j < inputs.length; j++) {',
-      '        pyodide.FS.writeFile("/workspace/inputs/" + inputs[j].name, new Uint8Array(inputs[j].data));',
-      '      }',
-      '      await pyodide.runPythonAsync(String(m.code || ""), { globals: sessionNamespace });',
-      '    } catch (e) {',
-      '      exitCode = 1;',
-      '      self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: String(e && e.message ? e.message : e) + "\\n" });',
-      '    }',
-      '    if (pyodide) collectOutputs(pyodide.FS, "/workspace/outputs", "", outputFiles, warnings);',
-      '    for (var w = 0; w < warnings.length; w++) self.postMessage({ type: "output", execId: activeExecId, stream: "stderr", text: warnings[w] + "\\n" });',
-      '    self.postMessage({ type: "result", execId: activeExecId, exitCode: exitCode, outputFiles: outputFiles }, outputFiles.map(function (f) { return f.data; }));',
-      '    activeExecId = null;',
-      '  }',
-      '};'
-    ].join("\\n");
+  function hasUnsafePathChars(s) {
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code === 92 || code < 32 || code === 127) return true;
+    }
+    return false;
+  }
+
+  function isValidSkillSlug(slug) {
+    return typeof slug === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug);
+  }
+
+  function isValidSkillScriptPath(relativePath) {
+    if (typeof relativePath !== "string" || !relativePath || hasUnsafePathChars(relativePath)) return false;
+    if (relativePath.startsWith("/") || relativePath.endsWith("/") || /^[a-zA-Z]:/.test(relativePath)) return false;
+    var parts = relativePath.split("/");
+    if (parts.length < 2 || parts[0] !== "scripts") return false;
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) return false;
+      var lowerSeg = seg.toLowerCase();
+      if (lowerSeg.indexOf("%2e") !== -1 || lowerSeg.indexOf("%2f") !== -1 || lowerSeg.indexOf("%5c") !== -1) return false;
+    }
+    return parts[parts.length - 1].toLowerCase().endsWith(".py");
   }
 
   window.addEventListener("message", function (event) {
@@ -270,7 +443,7 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
       if (initialized) return;
       sessionToken = msg.sessionToken;
       initialized = true;
-      var blob = new Blob([buildWorkerSource()], { type: "text/javascript" });
+      var blob = new Blob([WORKER_SOURCE], { type: "text/javascript" });
       workerUrl = URL.createObjectURL(blob);
       worker = new Worker(workerUrl);
       worker.onmessage = function (ev) {
@@ -293,6 +466,7 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
     }
     if (msg.type === "exec") {
       var inputs = Array.isArray(msg.inputFiles) ? msg.inputFiles : [];
+      var scripts = Array.isArray(msg.skillScripts) ? msg.skillScripts : [];
       var total = 0;
       var transfer = [];
       for (var i = 0; i < inputs.length; i++) {
@@ -301,11 +475,20 @@ export function buildPyodideSandboxSrcDoc(pyodideBaseUrl: string): string {
           transfer.push(inputs[i].data);
         }
       }
+      for (var s = 0; s < scripts.length; s++) {
+        var sc = scripts[s];
+        if (!sc || !isValidSkillSlug(sc.slug) || !isValidSkillScriptPath(sc.relativePath) || !(sc.data instanceof ArrayBuffer)) {
+          postToParent({ type: "result", sessionToken: sessionToken, execId: msg.execId, exitCode: 1, stderr: "Invalid skill script entry rejected by sandbox.\\n", outputFiles: [] });
+          return;
+        }
+        total += sc.data.byteLength;
+        transfer.push(sc.data);
+      }
       if (total > MAX_INPUT_TOTAL_BYTES) {
-        postToParent({ type: "result", sessionToken: sessionToken, execId: msg.execId, exitCode: 1, stderr: "Input files exceed 50 MB limit.\\n", outputFiles: [] });
+        postToParent({ type: "result", sessionToken: sessionToken, execId: msg.execId, exitCode: 1, stderr: "Input files and skill scripts exceed 50 MB limit.\\n", outputFiles: [] });
         return;
       }
-      worker.postMessage({ type: "exec", execId: msg.execId, code: msg.code, resetNamespace: Boolean(msg.resetNamespace), inputFiles: inputs }, transfer);
+      worker.postMessage({ type: "exec", execId: msg.execId, code: msg.code, resetNamespace: Boolean(msg.resetNamespace), inputFiles: inputs, skillScripts: scripts }, transfer);
     }
   });
   postToParent({ type: "sandbox-loaded" });
@@ -416,8 +599,9 @@ export class PyodideIframeExecutor implements ExecutionProvider {
       );
     }
 
-    // Enforce total input transfer cap BEFORE queuing or creating an iframe
+    // Enforce skill script validation & total input transfer cap BEFORE queuing or creating an iframe
     const inputFiles = req.inputFiles ?? [];
+    const skillScripts = req.skillScripts ?? [];
     let totalInputBytes = 0;
     for (const file of inputFiles) {
       if (!isArrayBufferValue(file.data)) {
@@ -425,9 +609,17 @@ export class PyodideIframeExecutor implements ExecutionProvider {
       }
       totalInputBytes += file.data.byteLength;
     }
+    for (const script of skillScripts) {
+      validateSkillSlug(script.slug);
+      validateSkillScriptRelativePath(script.relativePath);
+      if (!isArrayBufferValue(script.data)) {
+        throw new Error(`Skill script "${script.slug}/${script.relativePath}" must provide an ArrayBuffer.`);
+      }
+      totalInputBytes += script.data.byteLength;
+    }
     if (totalInputBytes > MAX_INPUT_TOTAL_BYTES) {
       throw new Error(
-        `Total input file size (${(totalInputBytes / (1024 * 1024)).toFixed(2)} MB) exceeds the 50 MB transfer limit.`
+        `Total input file & skill script size (${(totalInputBytes / (1024 * 1024)).toFixed(2)} MB) exceeds the 50 MB transfer limit.`
       );
     }
 
@@ -590,13 +782,25 @@ export class PyodideIframeExecutor implements ExecutionProvider {
     const resetNamespace = this.activeChatId !== null && this.activeChatId !== req.chatId;
     this.activeChatId = req.chatId;
 
-    // Prepare input files with cloned ArrayBuffers as transferables
+    // Prepare input files and read-only skill scripts with cloned ArrayBuffers as transferables
     const preparedInputs: Array<{ name: string; data: ArrayBuffer }> = [];
+    const preparedSkillScripts: ExecSkillScriptFile[] = [];
     const transferables: Transferable[] = [];
     for (const file of req.inputFiles ?? []) {
       const cloned = file.data.slice(0);
       preparedInputs.push({
         name: sanitizeWorkspaceFilename(file.name),
+        data: cloned,
+      });
+      transferables.push(cloned);
+    }
+    for (const script of req.skillScripts ?? []) {
+      const safeSlug = validateSkillSlug(script.slug);
+      const safeRelPath = validateSkillScriptRelativePath(script.relativePath);
+      const cloned = script.data.slice(0);
+      preparedSkillScripts.push({
+        slug: safeSlug,
+        relativePath: safeRelPath,
         data: cloned,
       });
       transferables.push(cloned);
@@ -676,6 +880,7 @@ export class PyodideIframeExecutor implements ExecutionProvider {
             code: req.code,
             resetNamespace,
             inputFiles: preparedInputs,
+            skillScripts: preparedSkillScripts,
           },
           "*",
           transferables

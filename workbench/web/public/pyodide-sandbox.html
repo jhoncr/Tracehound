@@ -33,6 +33,30 @@
     }
   }
 
+  function isValidSkillSlug(slug) {
+    return typeof slug === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug);
+  }
+
+  function isValidSkillScriptPath(relativePath) {
+    if (typeof relativePath !== "string" || !relativePath) return false;
+    if (relativePath.indexOf("\\") !== -1 || relativePath.indexOf("\u0000") !== -1) return false;
+    if (/[\u0000-\u001f\u007f]/.test(relativePath)) return false;
+    if (relativePath.startsWith("/") || relativePath.endsWith("/") || /^[a-zA-Z]:/.test(relativePath)) {
+      return false;
+    }
+    var parts = relativePath.split("/");
+    if (parts.length < 2 || parts[0] !== "scripts") return false;
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) return false;
+      var lowerSeg = seg.toLowerCase();
+      if (lowerSeg.indexOf("%2e") !== -1 || lowerSeg.indexOf("%2f") !== -1 || lowerSeg.indexOf("%5c") !== -1) {
+        return false;
+      }
+    }
+    return parts[parts.length - 1].toLowerCase().endsWith(".py");
+  }
+
   function buildWorkerSource() {
     return [
       '"use strict";',
@@ -76,7 +100,46 @@
       '  return parts.length > 0 ? parts.join("_") : "file";',
       '}',
       '',
+      'function isValidSkillSlug(slug) {',
+      '  return typeof slug === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug);',
+      '}',
+      '',
+      'function isValidSkillScriptPath(relativePath) {',
+      '  if (typeof relativePath !== "string" || !relativePath) return false;',
+      '  if (relativePath.indexOf("\\\\") !== -1 || relativePath.indexOf("\\u0000") !== -1) return false;',
+      '  if (/[\\u0000-\\u001f\\u007f]/.test(relativePath)) return false;',
+      '  if (relativePath.startsWith("/") || relativePath.endsWith("/") || /^[a-zA-Z]:/.test(relativePath)) return false;',
+      '  var parts = relativePath.split("/");',
+      '  if (parts.length < 2 || parts[0] !== "scripts") return false;',
+      '  for (var i = 0; i < parts.length; i++) {',
+      '    var seg = parts[i];',
+      '    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) return false;',
+      '    var lowerSeg = seg.toLowerCase();',
+      '    if (lowerSeg.indexOf("%2e") !== -1 || lowerSeg.indexOf("%2f") !== -1 || lowerSeg.indexOf("%5c") !== -1) return false;',
+      '  }',
+      '  return parts[parts.length - 1].toLowerCase().endsWith(".py");',
+      '}',
+      '',
+      'function makeWritableTree(FS, dirPath) {',
+      '  try { FS.chmod(dirPath, 0o755); } catch (_err) {}',
+      '  try {',
+      '    var entries = FS.readdir(dirPath);',
+      '    for (var i = 0; i < entries.length; i++) {',
+      '      var name = entries[i];',
+      '      if (name === "." || name === "..") continue;',
+      '      var full = dirPath + "/" + name;',
+      '      var stat = FS.stat(full);',
+      '      if (FS.isDir(stat.mode)) {',
+      '        makeWritableTree(FS, full);',
+      '      } else {',
+      '        try { FS.chmod(full, 0o644); } catch (_e2) {}',
+      '      }',
+      '    }',
+      '  } catch (_err) {}',
+      '}',
+      '',
       'function clearDirectory(FS, dirPath) {',
+      '  makeWritableTree(FS, dirPath);',
       '  try {',
       '    var entries = FS.readdir(dirPath);',
       '    for (var i = 0; i < entries.length; i++) {',
@@ -92,6 +155,41 @@
       '      }',
       '    }',
       '  } catch (_err) {}',
+      '}',
+      '',
+      'function mountSkillScriptsReadOnly(FS, scripts) {',
+      '  clearDirectory(FS, "/workspace/skills");',
+      '  FS.mkdirTree("/workspace/skills");',
+      '  try { FS.chmod("/workspace/skills", 0o755); } catch (_e) {}',
+      '  var writtenFiles = [];',
+      '  var dirSet = Object.create(null);',
+      '  dirSet["/workspace/skills"] = true;',
+      '  for (var i = 0; i < scripts.length; i++) {',
+      '    var item = scripts[i];',
+      '    if (!item || !isValidSkillSlug(item.slug) || !isValidSkillScriptPath(item.relativePath)) {',
+      '      throw new Error("Invalid skill script metadata rejected by sandbox.");',
+      '    }',
+      '    var fullPath = "/workspace/skills/" + item.slug + "/" + item.relativePath;',
+      '    var parentDir = fullPath.slice(0, fullPath.lastIndexOf("/"));',
+      '    FS.mkdirTree(parentDir);',
+      '    var parts = parentDir.split("/").filter(Boolean);',
+      '    var cur = "";',
+      '    for (var p = 0; p < parts.length; p++) {',
+      '      cur += "/" + parts[p];',
+      '      if (cur.indexOf("/workspace/skills") === 0) {',
+      '        dirSet[cur] = true;',
+      '      }',
+      '    }',
+      '    FS.writeFile(fullPath, new Uint8Array(item.data));',
+      '    writtenFiles.push(fullPath);',
+      '  }',
+      '  for (var f = 0; f < writtenFiles.length; f++) {',
+      '    FS.chmod(writtenFiles[f], 0o444);',
+      '  }',
+      '  var dirs = Object.keys(dirSet).sort(function (a, b) { return b.length - a.length; });',
+      '  for (var d = 0; d < dirs.length; d++) {',
+      '    FS.chmod(dirs[d], 0o555);',
+      '  }',
       '}',
       '',
       'function collectOutputs(FS, baseDir, relPrefix, out, warnings) {',
@@ -145,12 +243,14 @@
       '',
       '  pyodide.FS.mkdirTree("/workspace/inputs");',
       '  pyodide.FS.mkdirTree("/workspace/outputs");',
+      '  pyodide.FS.mkdirTree("/workspace/skills");',
       '',
       '  var bootstrapPython = [',
       '    "import os, sys, types",',
       '    "os.environ[\'MPLBACKEND\'] = \'Agg\'",',
       '    "os.makedirs(\'/workspace/inputs\', exist_ok=True)",',
       '    "os.makedirs(\'/workspace/outputs\', exist_ok=True)",',
+      '    "os.makedirs(\'/workspace/skills\', exist_ok=True)",',
       '    "_blocked_micropip = types.ModuleType(\'micropip\')",',
       '    "def _blocked_install(*args, **kwargs):",',
       '    "    raise RuntimeError(\'micropip network package downloads are disabled in the isolated sandbox.\')",',
@@ -205,6 +305,7 @@
       '      sessionNamespace = pyodide.globals.get("dict")();',
       '      clearDirectory(pyodide.FS, "/workspace/inputs");',
       '      clearDirectory(pyodide.FS, "/workspace/outputs");',
+      '      clearDirectory(pyodide.FS, "/workspace/skills");',
       '    }',
       '    self.postMessage({ type: "reset-done", resetId: msg.resetId });',
       '    return;',
@@ -229,6 +330,7 @@
       '      pyodide.FS.mkdirTree("/workspace/outputs");',
       '      clearDirectory(pyodide.FS, "/workspace/inputs");',
       '      clearDirectory(pyodide.FS, "/workspace/outputs");',
+      '      clearDirectory(pyodide.FS, "/workspace/skills");',
       '',
       '      var inputs = Array.isArray(msg.inputFiles) ? msg.inputFiles : [];',
       '      for (var i = 0; i < inputs.length; i++) {',
@@ -237,6 +339,9 @@
       '        var dataView = new Uint8Array(item.data);',
       '        pyodide.FS.writeFile("/workspace/inputs/" + safeName, dataView);',
       '      }',
+      '',
+      '      var skillScripts = Array.isArray(msg.skillScripts) ? msg.skillScripts : [];',
+      '      mountSkillScriptsReadOnly(pyodide.FS, skillScripts);',
       '',
       '      await pyodide.runPythonAsync(String(msg.code || ""), { globals: sessionNamespace });',
       '    } catch (err) {',
@@ -332,6 +437,7 @@
 
     if (msg.type === "exec") {
       var inputs = Array.isArray(msg.inputFiles) ? msg.inputFiles : [];
+      var scripts = Array.isArray(msg.skillScripts) ? msg.skillScripts : [];
       var totalBytes = 0;
       var transferables = [];
       for (var i = 0; i < inputs.length; i++) {
@@ -340,13 +446,29 @@
           transferables.push(inputs[i].data);
         }
       }
+      for (var s = 0; s < scripts.length; s++) {
+        var sc = scripts[s];
+        if (!sc || !isValidSkillSlug(sc.slug) || !isValidSkillScriptPath(sc.relativePath) || !(sc.data instanceof ArrayBuffer)) {
+          postToParent({
+            type: "result",
+            sessionToken: sessionToken,
+            execId: msg.execId,
+            exitCode: 1,
+            stderr: "Invalid skill script entry rejected by sandbox.\n",
+            outputFiles: []
+          });
+          return;
+        }
+        totalBytes += sc.data.byteLength;
+        transferables.push(sc.data);
+      }
       if (totalBytes > MAX_INPUT_TOTAL_BYTES) {
         postToParent({
           type: "result",
           sessionToken: sessionToken,
           execId: msg.execId,
           exitCode: 1,
-          stderr: "Input files exceed 50 MB limit.\n",
+          stderr: "Input files and skill scripts exceed 50 MB limit.\n",
           outputFiles: []
         });
         return;
@@ -356,7 +478,8 @@
         execId: msg.execId,
         code: msg.code,
         resetNamespace: Boolean(msg.resetNamespace),
-        inputFiles: inputs
+        inputFiles: inputs,
+        skillScripts: scripts
       }, transferables);
     }
   });

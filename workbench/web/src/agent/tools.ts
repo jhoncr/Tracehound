@@ -24,9 +24,11 @@ import {
   type Citation,
   type ExecInputFile,
   type ExecOutputChunk,
+  type ExecSkillScriptFile,
   type ExecutionProvider,
   type GatewayCatalogResponse,
   type GatewayClientInterface,
+  type OrgSkill,
   type PersonalMcpServer,
   type PersonalSkill,
   type Room,
@@ -34,9 +36,19 @@ import {
   type SearchCapabilitiesResponse,
   type WorkspaceRepository,
 } from "../types/contracts";
-import { inferMimeTypeFromFilename, MAX_INPUT_TOTAL_BYTES } from "../security/pyodideSandboxHost";
+import {
+  inferMimeTypeFromFilename,
+  MAX_INPUT_TOTAL_BYTES,
+  SKILL_SLUG_PATTERN,
+} from "../security/pyodideSandboxHost";
 import { WorkbenchMcpClient, type McpServerTarget, type McpToolDefinition } from "./mcpClient";
-import { resolveSkillBySlug } from "./skills";
+import {
+  formatLoadedSkillBundle,
+  isPyodideExecutableScript,
+  loadFullSkillBundle,
+  readSkillBundledFile,
+  validateSkillRelativePath,
+} from "./skills";
 
 export const MAX_TOOL_OUTPUT_BYTES = 32 * 1024; // 32 KiB (32768 bytes)
 
@@ -89,6 +101,7 @@ export interface BuildAgentToolSetOptions {
   executor: ExecutionProvider;
   mcpClient: WorkbenchMcpClient;
   attachedArtifactIds?: string[];
+  loadedSkillSlugs?: Set<string>;
   onArtifactCreated?: (artifact: Artifact) => void;
   signal?: AbortSignal;
 }
@@ -257,6 +270,68 @@ async function findRoomArtifact(
   return artifacts.find((a) => a.name.toLowerCase() === lower) ?? null;
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: string };
+  return e.name === "AbortError" || e.code === "ABORT_ERR";
+}
+
+function resolveEnabledAndLoadedSkills(
+  identifiers: Iterable<string>,
+  orgSkills: OrgSkill[],
+  personalSkills: PersonalSkill[]
+): Array<
+  | { scope: "personal"; slug: string; skill: PersonalSkill }
+  | { scope: "org"; slug: string; skill: OrgSkill }
+> {
+  const resolved: Array<
+    | { scope: "personal"; slug: string; skill: PersonalSkill }
+    | { scope: "org"; slug: string; skill: OrgSkill }
+  > = [];
+  const seenSlugs = new Set<string>();
+
+  for (const rawId of identifiers) {
+    const trimmed = String(rawId ?? "").trim().toLowerCase();
+    if (!trimmed) continue;
+
+    // Personal skill overrides org skill with same slug
+    const personal = personalSkills.find((p) => {
+      const pSlug = p.slug.trim().toLowerCase();
+      const pId = p.id.trim().toLowerCase();
+      return (
+        pSlug === trimmed ||
+        pId === trimmed ||
+        `personal:${pSlug}` === trimmed ||
+        `personal:${pId}` === trimmed
+      );
+    });
+    if (personal) {
+      const slug = personal.slug.trim();
+      const slugKey = slug.toLowerCase();
+      if (!seenSlugs.has(slugKey) && SKILL_SLUG_PATTERN.test(slug)) {
+        seenSlugs.add(slugKey);
+        resolved.push({ scope: "personal", slug, skill: personal });
+      }
+      continue;
+    }
+
+    const org = orgSkills.find((o) => {
+      const oSlug = o.slug.trim().toLowerCase();
+      return oSlug === trimmed || `org:${oSlug}` === trimmed;
+    });
+    if (org) {
+      const slug = org.slug.trim();
+      const slugKey = slug.toLowerCase();
+      if (!seenSlugs.has(slugKey) && SKILL_SLUG_PATTERN.test(slug)) {
+        seenSlugs.add(slugKey);
+        resolved.push({ scope: "org", slug, skill: org });
+      }
+    }
+  }
+
+  return resolved;
+}
+
 /**
  * Builds the complete set of tools available for an agent turn, respecting
  * search enablement, room MCP & skill config, and ExecutionProvider capabilities.
@@ -268,6 +343,7 @@ export async function buildAgentToolSet(
   toolMap: Map<string, RegisteredTool>;
   openAiTools: OpenAiToolSchema[];
   mcpDiscoveryWarnings: string[];
+  loadedSkillSlugs: Set<string>;
 }> {
   const {
     room,
@@ -286,6 +362,7 @@ export async function buildAgentToolSet(
     signal,
   } = opts;
 
+  const loadedSkillSlugs = opts.loadedSkillSlugs ?? new Set<string>();
   const tools: RegisteredTool[] = [];
   const mcpDiscoveryWarnings: string[] = [];
 
@@ -695,7 +772,7 @@ export async function buildAgentToolSet(
   });
 
   // -------------------------------------------------------------------------
-  // 3. Skills Progressive Disclosure Tool (`load_skill`)
+  // 3. Skills Progressive Disclosure Tools (`load_skill`, `read_skill_file`)
   // -------------------------------------------------------------------------
   tools.push({
     name: "load_skill",
@@ -706,7 +783,8 @@ export async function buildAgentToolSet(
       type: "function",
       function: {
         name: "load_skill",
-        description: "Load the full markdown instructions of an enabled organization or personal skill by slug.",
+        description:
+          "Load the full SKILL.md instructions and bundled file manifest (references/, templates/, scripts/) of an organization or personal skill by slug.",
         parameters: {
           type: "object",
           properties: {
@@ -716,21 +794,102 @@ export async function buildAgentToolSet(
         },
       },
     },
-    execute: async (args) => {
+    execute: async (args, { signal: callSignal }) => {
       const slug = String(args.slug ?? "").trim();
       if (!slug) {
         return wrapOutput("Error: 'slug' parameter is required.", { isError: true });
       }
-      const resolved = resolveSkillBySlug(slug, catalog.skills, personalSkills);
-      if (!resolved) {
+      try {
+        const bundle = await loadFullSkillBundle(slug, {
+          orgSkills: catalog.skills ?? [],
+          personalSkills,
+          repo,
+          gateway,
+          signal: callSignal,
+        });
+        if (!bundle) {
+          return wrapOutput(
+            `Skill "${slug}" was not found. Check the Available Room Skills index for valid slugs.`,
+            { isError: true }
+          );
+        }
+        loadedSkillSlugs.add(bundle.slug);
+        return wrapOutput(formatLoadedSkillBundle(bundle));
+      } catch (err) {
+        if (err instanceof TokenExpiredError || callSignal?.aborted || isAbortLikeError(err)) {
+          throw err;
+        }
         return wrapOutput(
-          `Skill "${slug}" was not found. Check the Available Room Skills index for valid slugs.`,
+          `Error loading skill "${slug}": ${err instanceof Error ? err.message : String(err)}`,
           { isError: true }
         );
       }
-      return wrapOutput(
-        `# Skill: ${resolved.name} (${resolved.slug}, ${resolved.scope})\n\n${resolved.bodyMarkdown}`
-      );
+    },
+  });
+
+  tools.push({
+    name: "read_skill_file",
+    displayToolName: "read_skill_file",
+    needsApproval: false, // Read-only auto-approved tool (TRD §6.2 & §6.3)
+    approvalKind: "mcp",
+    schema: {
+      type: "function",
+      function: {
+        name: "read_skill_file",
+        description:
+          "Read a bundled text file (references/, templates/, or scripts/) from an organization or personal skill using its canonical relative path.",
+        parameters: {
+          type: "object",
+          properties: {
+            slug: { type: "string", description: "Skill slug." },
+            relative_path: {
+              type: "string",
+              description: "Canonical relative path inside the skill bundle (e.g. 'references/checklist.md', 'templates/report.md', 'scripts/summarize_csv.py').",
+            },
+          },
+          required: ["slug", "relative_path"],
+        },
+      },
+    },
+    execute: async (args, { signal: callSignal }) => {
+      const slug = String(args.slug ?? "").trim();
+      const rawPath = String(args.relative_path ?? args.relativePath ?? args.path ?? "").trim();
+      if (!slug) {
+        return wrapOutput("Error: 'slug' parameter is required.", { isError: true });
+      }
+      if (!rawPath) {
+        return wrapOutput("Error: 'relative_path' parameter is required.", { isError: true });
+      }
+
+      let safePath: string;
+      try {
+        safePath = validateSkillRelativePath(rawPath);
+      } catch (err) {
+        return wrapOutput(`Error: ${err instanceof Error ? err.message : String(err)}`, {
+          isError: true,
+        });
+      }
+
+      try {
+        const file = await readSkillBundledFile(slug, safePath, {
+          orgSkills: catalog.skills ?? [],
+          personalSkills,
+          repo,
+          gateway,
+          signal: callSignal,
+        });
+        return wrapOutput(
+          `# Skill File: ${file.slug}/${file.relativePath} (${file.scope}, ${file.contentType})\n\n${file.text}`
+        );
+      } catch (err) {
+        if (err instanceof TokenExpiredError || callSignal?.aborted || isAbortLikeError(err)) {
+          throw err;
+        }
+        return wrapOutput(
+          `Error reading skill file "${slug}/${safePath}": ${err instanceof Error ? err.message : String(err)}`,
+          { isError: true }
+        );
+      }
     },
   });
 
@@ -830,7 +989,7 @@ export async function buildAgentToolSet(
         function: {
           name: "run_python",
           description:
-            "Execute Python code in the isolated null-origin Pyodide WASM sandbox (numpy, pandas, matplotlib Agg, pillow, pypdf, openpyxl). Selected room artifacts are mounted at /workspace/inputs/<name>. Any files written to /workspace/outputs/ are automatically promoted into versioned Room Artifacts.",
+            "Execute Python code in the isolated null-origin Pyodide WASM sandbox (numpy, pandas, matplotlib Agg, pillow, pypdf, openpyxl). Selected room artifacts are mounted at /workspace/inputs/<name>, and pure-Python scripts from enabled/loaded skills are mounted read-only at /workspace/skills/<slug>/scripts/<filename>. Any files written to /workspace/outputs/ are automatically promoted into versioned Room Artifacts.",
           parameters: {
             type: "object",
             properties: {
@@ -904,6 +1063,110 @@ export async function buildAgentToolSet(
           );
         }
 
+        // Collect pure-Python skill scripts (`scripts/*.py`) from room-enabled & loaded skills
+        const skillScripts: ExecSkillScriptFile[] = [];
+        const activeSkillIdentifiers = new Set<string>([
+          ...(room.enabledSkillIds ?? []),
+          ...Array.from(loadedSkillSlugs),
+        ]);
+        const activeSkills = resolveEnabledAndLoadedSkills(
+          activeSkillIdentifiers,
+          catalog.skills ?? [],
+          personalSkills
+        );
+
+        for (const entry of activeSkills) {
+          if (callSignal?.aborted) {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          }
+          if (entry.scope === "personal") {
+            const files = (await repo.listPersonalSkillFiles?.(entry.skill.id)) ?? [];
+            for (const file of files) {
+              if (!isPyodideExecutableScript(file.relativePath)) {
+                continue;
+              }
+              let canonicalRel: string;
+              try {
+                canonicalRel = validateSkillRelativePath(file.relativePath);
+              } catch {
+                continue;
+              }
+              let buffer: ArrayBuffer | null = null;
+              if (repo.readPersonalSkillFileBlob) {
+                const blob = await repo.readPersonalSkillFileBlob(entry.skill.id, canonicalRel);
+                if (blob) {
+                  buffer = await readBlobAsArrayBuffer(blob);
+                }
+              } else if (repo.readPersonalSkillFileText) {
+                const text = await repo.readPersonalSkillFileText(entry.skill.id, canonicalRel);
+                if (text !== null && text !== undefined) {
+                  buffer = textEncoder.encode(text).slice().buffer;
+                }
+              }
+              if (!buffer) {
+                continue;
+              }
+              if (totalInputBytes + buffer.byteLength > MAX_INPUT_TOTAL_BYTES) {
+                return wrapOutput(
+                  `Error: Input files and skill scripts exceed the 50 MB sandbox transfer limit (${(
+                    (totalInputBytes + buffer.byteLength) /
+                    (1024 * 1024)
+                  ).toFixed(2)} MB).`,
+                  { isError: true }
+                );
+              }
+              totalInputBytes += buffer.byteLength;
+              skillScripts.push({
+                slug: entry.slug,
+                relativePath: canonicalRel,
+                data: buffer,
+              });
+            }
+          } else {
+            const orgFiles = entry.skill.files ?? [];
+            for (const file of orgFiles) {
+              if (!isPyodideExecutableScript(file.relative_path) || file.executable_in_pyodide === false) {
+                continue;
+              }
+              if (!gateway.getCatalogSkillFile) {
+                continue;
+              }
+              let canonicalRel: string;
+              try {
+                canonicalRel = validateSkillRelativePath(file.relative_path);
+              } catch {
+                continue;
+              }
+              try {
+                const fetched = await gateway.getCatalogSkillFile(entry.slug, canonicalRel, callSignal);
+                const buffer = fetched.bytes
+                  ? fetched.bytes.slice().buffer
+                  : textEncoder.encode(fetched.text).slice().buffer;
+                if (totalInputBytes + buffer.byteLength > MAX_INPUT_TOTAL_BYTES) {
+                  return wrapOutput(
+                    `Error: Input files and skill scripts exceed the 50 MB sandbox transfer limit (${(
+                      (totalInputBytes + buffer.byteLength) /
+                      (1024 * 1024)
+                    ).toFixed(2)} MB).`,
+                    { isError: true }
+                  );
+                }
+                totalInputBytes += buffer.byteLength;
+                skillScripts.push({
+                  slug: entry.slug,
+                  relativePath: canonicalRel,
+                  data: buffer,
+                });
+              } catch (err) {
+                if (err instanceof TokenExpiredError || callSignal?.aborted || isAbortLikeError(err)) {
+                  throw err;
+                }
+                // Skip individual missing/unreachable optional skill script cleanly
+              }
+            }
+          }
+        }
+
         const timeoutMs =
           typeof args.timeout_seconds === "number" && args.timeout_seconds > 0
             ? Math.min(120, args.timeout_seconds) * 1000
@@ -915,6 +1178,7 @@ export async function buildAgentToolSet(
             code,
             language: "python",
             inputFiles,
+            ...(skillScripts.length > 0 ? { skillScripts } : {}),
             timeoutMs,
           },
           (chunk) => {
@@ -989,5 +1253,6 @@ export async function buildAgentToolSet(
     toolMap,
     openAiTools: tools.map((t) => t.schema),
     mcpDiscoveryWarnings,
+    loadedSkillSlugs,
   };
 }

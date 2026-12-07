@@ -1,8 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildSkillIndexPrompt,
+  extractSlashSkillTriggers,
+  formatLoadedSkillBundle,
+  isPyodideExecutableScript,
+  isUnsupportedShellOrBinaryScript,
+  loadFullSkillBundle,
   parseSkillMarkdown,
+  readSkillBundledFile,
   resolveSkillBySlug,
+  validateSkillRelativePath,
 } from "../agent/skills";
 import { WorkbenchMcpClient, type McpServerTarget } from "../agent/mcpClient";
 import {
@@ -117,6 +124,227 @@ describe("Skills Progressive Disclosure (skills.ts)", () => {
     expect(resolvedOverride!.bodyMarkdown).toBe("Personal override body");
 
     expect(resolveSkillBySlug("does-not-exist", orgSkills, personalSkills)).toBeNull();
+  });
+
+  it("enforces strict canonical relative-path validation and distinguishes Pyodide .py vs shell/binary scripts", () => {
+    // Valid canonical paths
+    expect(validateSkillRelativePath("SKILL.md")).toBe("SKILL.md");
+    expect(validateSkillRelativePath("references/checklist.md")).toBe("references/checklist.md");
+    expect(validateSkillRelativePath("references/nested/rubric.md")).toBe("references/nested/rubric.md");
+    expect(validateSkillRelativePath("templates/postmortem.md")).toBe("templates/postmortem.md");
+    expect(validateSkillRelativePath("scripts/summarize_csv.py")).toBe("scripts/summarize_csv.py");
+    expect(validateSkillRelativePath("scripts/deploy.sh")).toBe("scripts/deploy.sh");
+
+    // Rejected unsafe/disallowed paths
+    const badPaths = [
+      "",
+      "   ",
+      "../SKILL.md",
+      "references/../../etc/passwd",
+      "/etc/passwd",
+      "/references/checklist.md",
+      "references/checklist.md/",
+      "references\\checklist.md",
+      "scripts/a\0b.py",
+      "C:/Windows/System32/drivers/etc/hosts",
+      "references/.env",
+      "scripts/.hidden.py",
+      ".git/config",
+      "references/%2e%2e/secret.md",
+      "references//double.md",
+      "other/file.md",
+      "README.md",
+      "references",
+    ];
+    for (const bad of badPaths) {
+      expect(() => validateSkillRelativePath(bad), `expected reject: ${JSON.stringify(bad)}`).toThrow();
+    }
+
+    // Pyodide executable vs unsupported script classification
+    expect(isPyodideExecutableScript("scripts/summarize_csv.py")).toBe(true);
+    expect(isPyodideExecutableScript("scripts/helpers/metrics.py")).toBe(true);
+    expect(isPyodideExecutableScript("scripts/deploy.sh")).toBe(false);
+    expect(isPyodideExecutableScript("scripts/triage.bash")).toBe(false);
+    expect(isPyodideExecutableScript("scripts/kubectl-bin")).toBe(false);
+    expect(isPyodideExecutableScript("references/example.py")).toBe(false);
+    expect(isPyodideExecutableScript("scripts/../evil.py")).toBe(false);
+
+    expect(isUnsupportedShellOrBinaryScript("scripts/deploy.sh")).toBe(true);
+    expect(isUnsupportedShellOrBinaryScript("scripts/triage.bash")).toBe(true);
+    expect(isUnsupportedShellOrBinaryScript("scripts/native_cli")).toBe(true);
+    expect(isUnsupportedShellOrBinaryScript("scripts/summarize_csv.py")).toBe(false);
+    expect(isUnsupportedShellOrBinaryScript("references/checklist.md")).toBe(false);
+    expect(isUnsupportedShellOrBinaryScript("scripts/../evil.sh")).toBe(false);
+  });
+
+  it("extracts deterministic /skill-name triggers while ignoring URLs and file paths", () => {
+    expect(extractSlashSkillTriggers("/sre-postmortem investigate the Qdrant outage")).toEqual([
+      "sre-postmortem",
+    ]);
+    expect(
+      extractSlashSkillTriggers(
+        "Please apply /data-analysis-python to /workspace/inputs/latency.csv and check /sre-postmortem."
+      )
+    ).toEqual(["data-analysis-python", "sre-postmortem"]);
+    expect(
+      extractSlashSkillTriggers("/sre-postmortem duplicate /SRE-Postmortem and (/custom_triage)")
+    ).toEqual(["sre-postmortem", "custom_triage"]);
+
+    // Must ignore URLs, file paths, ratios, and slash-prefixed filenames
+    expect(
+      extractSlashSkillTriggers(
+        "Read https://confluence.corp.internal/sre-postmortem and http://10.0.0.1:8000/v1/search"
+      )
+    ).toEqual([]);
+    expect(
+      extractSlashSkillTriggers(
+        "Inspect /workspace/inputs/a.csv, /etc/passwd, /gw/catalog/skills/sre-postmortem/SKILL.md, and /report.csv"
+      )
+    ).toEqual([]);
+    expect(extractSlashSkillTriggers("Compare A/B testing with CI/CD and //comments")).toEqual([]);
+  });
+
+  it("lazily loads Org and Personal skill bundles with manifests and blocks traversal in readSkillBundledFile", async () => {
+    const lazyOrgSkills: OrgSkill[] = [
+      {
+        slug: "data-analysis-python",
+        name: "Python CSV Analysis",
+        description: "Analyze CSVs cleanly",
+        tags: ["python"],
+        body_markdown: "", // empty -> must fetch SKILL.md lazily!
+        files: [
+          {
+            relative_path: "references/checklist.md",
+            size_bytes: 120,
+            mime_type: "text/markdown",
+            executable_in_pyodide: false,
+          },
+          {
+            relative_path: "scripts/summarize_csv.py",
+            size_bytes: 400,
+            mime_type: "text/x-python",
+            executable_in_pyodide: true,
+          },
+          {
+            relative_path: "scripts/kubectl_dump.sh",
+            size_bytes: 90,
+            mime_type: "application/x-sh",
+            executable_in_pyodide: false,
+          },
+        ],
+      },
+    ];
+
+    const getCatalogSkillFile = vi.fn(async (slug: string, relPath: string) => {
+      if (slug === "data-analysis-python" && relPath === "SKILL.md") {
+        const text = "---\nname: Python CSV Analysis\n---\n# Lazy Body\nUse summarize_csv.py.";
+        return { text, contentType: "text/markdown", bytes: new TextEncoder().encode(text) };
+      }
+      if (slug === "data-analysis-python" && relPath === "references/checklist.md") {
+        const text = "# Checklist\n1. Check null counts.";
+        return { text, contentType: "text/markdown", bytes: new TextEncoder().encode(text) };
+      }
+      throw new Error(`Not found: ${slug}/${relPath}`);
+    });
+
+    const gateway = {
+      getCatalogSkillFile,
+    } as unknown as GatewayClientInterface;
+
+    const repo = {
+      listPersonalSkillFiles: vi.fn(async (skillId: string) =>
+        skillId === "ps-1"
+          ? [
+              {
+                id: "psf-1",
+                skillId: "ps-1",
+                relativePath: "templates/triage.md",
+                mimeType: "text/markdown",
+                sha256: "abc",
+                sizeBytes: 55,
+                executableInPyodide: false,
+                updatedAt: "2026-01-01T00:00:00Z",
+              },
+              {
+                id: "psf-2",
+                skillId: "ps-1",
+                relativePath: "scripts/parse_events.py",
+                mimeType: "text/x-python",
+                sha256: "def",
+                sizeBytes: 88,
+                executableInPyodide: true,
+                updatedAt: "2026-01-01T00:00:00Z",
+              },
+            ]
+          : []
+      ),
+      readPersonalSkillFileText: vi.fn(async (skillId: string, relPath: string) =>
+        skillId === "ps-1" && relPath === "templates/triage.md" ? "# Triage Template\n- Pod:" : null
+      ),
+    } as unknown as WorkspaceRepository;
+
+    // 1. Lazy Org skill load
+    const orgBundle = await loadFullSkillBundle("data-analysis-python", {
+      orgSkills: lazyOrgSkills,
+      personalSkills,
+      repo,
+      gateway,
+    });
+    expect(orgBundle).not.toBeNull();
+    expect(getCatalogSkillFile).toHaveBeenCalledWith("data-analysis-python", "SKILL.md", undefined);
+    expect(orgBundle!.bodyMarkdown).toContain("# Lazy Body");
+    expect(orgBundle!.files).toHaveLength(3);
+    expect(orgBundle!.files.find((f) => f.relativePath === "scripts/summarize_csv.py")?.executableInPyodide).toBe(true);
+    expect(orgBundle!.files.find((f) => f.relativePath === "scripts/kubectl_dump.sh")?.unsupportedScript).toBe(true);
+
+    const formatted = formatLoadedSkillBundle(orgBundle!);
+    expect(formatted).toContain("/workspace/skills/data-analysis-python/scripts/summarize_csv.py");
+    expect(formatted).toContain("UNSUPPORTED in v1 Pyodide");
+
+    // 2. Personal skill load
+    const personalBundle = await loadFullSkillBundle("custom-triage", {
+      orgSkills: lazyOrgSkills,
+      personalSkills,
+      repo,
+      gateway,
+    });
+    expect(personalBundle).not.toBeNull();
+    expect(personalBundle!.scope).toBe("personal");
+    expect(personalBundle!.files.map((f) => f.relativePath)).toEqual([
+      "templates/triage.md",
+      "scripts/parse_events.py",
+    ]);
+
+    // 3. readSkillBundledFile (Org + Personal)
+    const orgRef = await readSkillBundledFile("data-analysis-python", "references/checklist.md", {
+      orgSkills: lazyOrgSkills,
+      personalSkills,
+      repo,
+      gateway,
+    });
+    expect(orgRef.scope).toBe("org");
+    expect(orgRef.text).toContain("Check null counts");
+
+    const personalTpl = await readSkillBundledFile("custom-triage", "templates/triage.md", {
+      orgSkills: lazyOrgSkills,
+      personalSkills,
+      repo,
+      gateway,
+    });
+    expect(personalTpl.scope).toBe("personal");
+    expect(personalTpl.text).toContain("# Triage Template");
+
+    // 4. Traversal blocked BEFORE hitting gateway or repo
+    getCatalogSkillFile.mockClear();
+    await expect(
+      readSkillBundledFile("data-analysis-python", "references/../../etc/passwd", {
+        orgSkills: lazyOrgSkills,
+        personalSkills,
+        repo,
+        gateway,
+      })
+    ).rejects.toThrow(/traversal/i);
+    expect(getCatalogSkillFile).not.toHaveBeenCalled();
   });
 });
 
