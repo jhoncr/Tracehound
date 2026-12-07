@@ -22,6 +22,7 @@ export interface ModelCapabilityOverride {
   supports_vision: boolean;
   supports_tools: boolean;
   supports_reasoning: boolean;
+  supports_stream_usage?: boolean;
   recommended?: boolean;
 }
 
@@ -35,12 +36,20 @@ export interface RoomTemplate {
   system_instructions: string;
 }
 
+export interface OrgSkillFileEntry {
+  relative_path: string;
+  size_bytes: number;
+  mime_type: string;
+  executable_in_pyodide: boolean;
+}
+
 export interface OrgSkill {
   slug: string;
   name: string;
   description: string;
   tags: string[];
   body_markdown: string;
+  files?: OrgSkillFileEntry[];
 }
 
 export interface OrgMcpServer {
@@ -84,6 +93,7 @@ export interface DiscoveredModel {
   supportsVision: boolean;
   supportsTools: boolean;
   supportsReasoning: boolean;
+  supportsStreamUsage?: boolean;
   recommended: boolean;
   source: "gateway" | "catalog";
 }
@@ -353,6 +363,24 @@ export interface PersonalSkill {
   updatedAt: string;
 }
 
+export interface PersonalSkillFile {
+  id: string;
+  skillId: string;
+  relativePath: string;
+  mimeType: string;
+  sha256: string;
+  sizeBytes: number;
+  executableInPyodide: boolean;
+  updatedAt: string;
+}
+
+export interface SavePersonalSkillFileInput {
+  skillId: string;
+  relativePath: string;
+  mimeType?: string;
+  data: Blob | ArrayBuffer | Uint8Array | string;
+}
+
 export interface PersonalMcpServer {
   id: string;
   name: string;
@@ -420,6 +448,8 @@ export interface WorkspaceRepository {
   listMessages(chatId: string): Promise<Message[]>;
   appendMessage(message: Omit<Message, "id" | "seq" | "createdAt"> & { id?: string; createdAt?: string }): Promise<Message>;
   updateMessage(messageId: string, patch: Partial<Omit<Message, "id" | "chatId" | "seq">>): Promise<Message>;
+  forkChat?(chatId: string, upToSeq: number, title?: string): Promise<Chat>;
+  truncateChatMessagesAfter?(chatId: string, maxSeqInclusive: number): Promise<number>;
 
   // Artifacts & Versions (opaque binary payloads — never opfsPath)
   listArtifacts(roomId: string): Promise<Artifact[]>;
@@ -438,10 +468,15 @@ export interface WorkspaceRepository {
   updatePinnedDocNote(pinId: string, note: string): Promise<PinnedDoc>;
   unpinDoc(pinId: string): Promise<void>;
 
-  // Personal Skills
+  // Personal Skills & Bundled Skill Files (OPFS-backed, <= 1 MB/file, <= 5 MB/bundle)
   listPersonalSkills(): Promise<PersonalSkill[]>;
   savePersonalSkill(skill: Omit<PersonalSkill, "id" | "updatedAt"> & { id?: string }): Promise<PersonalSkill>;
   deletePersonalSkill(skillId: string): Promise<void>;
+  listPersonalSkillFiles?(skillId: string): Promise<PersonalSkillFile[]>;
+  savePersonalSkillFile?(input: SavePersonalSkillFileInput): Promise<PersonalSkillFile>;
+  readPersonalSkillFileBlob?(skillId: string, relativePath: string): Promise<Blob | null>;
+  readPersonalSkillFileText?(skillId: string, relativePath: string): Promise<string | null>;
+  deletePersonalSkillFile?(skillId: string, relativePath: string): Promise<void>;
 
   // Personal MCP Servers
   listPersonalMcpServers(): Promise<PersonalMcpServer[]>;
@@ -536,14 +571,20 @@ export interface IngestFileOptions {
 // ---------------------------------------------------------------------------
 
 export interface ZipImportPreview {
-  scope: "room" | "workspace";
+  scope: "room" | "workspace" | "skill";
   schemaVersion: number;
   roomCount: number;
   roomNames: string[];
   chatCount: number;
   artifactCount: number;
   pinnedDocCount: number;
-  skills: Array<{ slug: string; name: string; description: string }>;
+  skills: Array<{
+    slug: string;
+    name: string;
+    description: string;
+    fileCount?: number;
+    bundledScripts?: Array<{ relativePath: string; executableInPyodide: boolean }>;
+  }>;
   customMcpServers: Array<{ id: string; name: string; url: string }>;
   totalUncompressedBytes: number;
   warnings: string[];
@@ -569,11 +610,18 @@ export interface ExecOutputFile {
   data: ArrayBuffer;
 }
 
+export interface ExecSkillScriptFile {
+  slug: string;
+  relativePath: string;
+  data: ArrayBuffer;
+}
+
 export interface ExecRequest {
   chatId: string;
   code: string;
   language: "python" | "bash";
   inputFiles?: ExecInputFile[];
+  skillScripts?: ExecSkillScriptFile[];
   timeoutMs?: number;
 }
 
@@ -623,13 +671,22 @@ export class GatewayHttpError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly detail: string;
+  readonly retryAfterSeconds?: number;
+  readonly isContextLengthError?: boolean;
 
-  constructor(status: number, detail: string, code?: string) {
+  constructor(
+    status: number,
+    detail: string,
+    code?: string,
+    opts?: { retryAfterSeconds?: number; isContextLengthError?: boolean }
+  ) {
     super(detail);
     this.name = "GatewayHttpError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
+    this.isContextLengthError = opts?.isContextLengthError;
   }
 }
 
@@ -639,6 +696,7 @@ export type McpTarget =
 
 export interface GatewayClientInterface {
   getCatalog(signal?: AbortSignal): Promise<GatewayCatalogResponse>;
+  getCatalogSkillFile?(slug: string, relativePath: string, signal?: AbortSignal): Promise<{ text: string; contentType: string; bytes: Uint8Array }>;
   getSearchCapabilities(signal?: AbortSignal): Promise<SearchCapabilitiesResponse>;
   searchQuery(req: SearchQueryRequest, signal?: AbortSignal): Promise<SearchQueryResponse>;
   getDocumentContext(

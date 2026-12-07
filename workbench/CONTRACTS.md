@@ -19,7 +19,9 @@ All `/gw/*` endpoints:
 | `/health/live` | `GET` | — | `200 {"status": "ok"}` |
 | `/health/ready` | `GET` | — | `200 {"status": "ready", "search_provider": "...", "search_reachable": true\|false\|null}` |
 | `/metrics` | `GET` | — | Prometheus text exposition (unlabeled active client gauges `workbench_active_clients_15m`, `workbench_active_clients_24h`, latency, errors, SSRF blocks) |
-| `/gw/catalog` | `GET` | — | `GatewayCatalogResponse` (see `workbench/web/src/types/contracts.ts`) |
+| `/gw/catalog` | `GET` | — | `GatewayCatalogResponse` (see `workbench/web/src/types/contracts.ts` & `api.ts`; includes `supports_stream_usage` and org skill `files[]` manifest) |
+| `/gw/catalog/skills/{slug}/{path:path}` | `GET` | Same-origin guarded; canonical relative path only (rejects `..`, symlinks, absolute paths) | Lazy read-only fetch of Org-Curated `SKILL.md` and bundled `references/`, `templates/`, `scripts/` files |
+| `/assets/pyodide/*` | `GET` | Static read-only Pyodide WASM/wheel assets | `Access-Control-Allow-Origin: *`, `Cross-Origin-Resource-Policy: cross-origin`, `Cache-Control: public, max-age=31536000, immutable` (NEVER emitted on `/gw/*` or SPA HTML) |
 | `/gw/search/capabilities` | `GET` | Optional `X-Search-Authorization` | `SearchCapabilitiesResponse` |
 | `/gw/search/query` | `POST` | JSON `SearchQueryRequest` (cap 256 KiB) | `SearchQueryResponse` |
 | `/gw/search/documents/{doc_id:path}` | `GET` | Query: `chunk_index?`, `window=2` | `DocumentContextResponse` (rejects traversal/admin paths) |
