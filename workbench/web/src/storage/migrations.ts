@@ -87,6 +87,19 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
       ensureStore(db, tx, DEVICE_LOCAL_STORES.ROOM_SEARCH_INDEX, { keyPath: "roomId" });
     },
   },
+  {
+    version: 2,
+    description: "Add OPFS-backed personalSkillFiles domain store for open SKILL.md bundles",
+    upgrade(db: IDBDatabase, tx: IDBTransaction): void {
+      const personalSkillFiles = ensureStore(db, tx, DOMAIN_STORES.PERSONAL_SKILL_FILES, {
+        keyPath: "id",
+      });
+      ensureIndex(personalSkillFiles, "by_skillId", "skillId");
+      ensureIndex(personalSkillFiles, "by_skill_path", ["skillId", "relativePath"], {
+        unique: true,
+      });
+    },
+  },
 ];
 
 export function runMigrations(

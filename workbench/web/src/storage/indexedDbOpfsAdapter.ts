@@ -24,9 +24,11 @@ import type {
   Message,
   PersonalMcpServer,
   PersonalSkill,
+  PersonalSkillFile,
   PinnedDoc,
   Room,
   SaveArtifactInput,
+  SavePersonalSkillFileInput,
   StorageHealthInfo,
   WorkspaceRepository,
   WorkspaceSyncEvent,
@@ -52,6 +54,13 @@ const BLOB_PREFIX = "blobs/";
 const THUMB_PREFIX = "thumbs/";
 const PRIVATE_MODE_QUOTA_THRESHOLD_BYTES = 150 * 1024 * 1024; // ~150 MiB heuristic
 
+export const SKILL_FILE_LIMITS = {
+  MAX_FILE_BYTES: 1024 * 1024, // 1 MB per bundled file
+  MAX_BUNDLE_BYTES: 5 * 1024 * 1024, // 5 MB total per personal skill bundle
+} as const;
+
+const ALLOWED_PERSONAL_SKILL_DIRS = new Set(["references", "templates", "scripts"]);
+
 const textDecoder = new TextDecoder("utf-8");
 
 function blobKeyForHash(sha256: string): string {
@@ -60,6 +69,129 @@ function blobKeyForHash(sha256: string): string {
 
 function thumbKeyForArtifact(artifactId: string): string {
   return `${THUMB_PREFIX}${artifactId}.webp`;
+}
+
+/**
+ * Validates and canonicalizes a bundled personal skill relative path.
+ * Allows only `references/...`, `templates/...`, and `scripts/...`.
+ * Strictly rejects `..`, leading `/`, `\`, NUL/control bytes, Windows drive letters,
+ * trailing `/`, empty segments, and hidden dot-segments (`.git`, `.env`, etc.).
+ */
+export function validatePersonalSkillRelativePath(relativePath: string): string {
+  if (typeof relativePath !== "string" || relativePath.length === 0) {
+    throw new Error("Skill file relativePath must be a non-empty string.");
+  }
+  if (/[\x00-\x1f\x7f]/.test(relativePath)) {
+    throw new Error(
+      `Rejected skill file path containing NUL or control characters: '${relativePath.replace(/\0/g, "\\0")}'.`
+    );
+  }
+  if (relativePath.includes("\\")) {
+    throw new Error(
+      `Rejected skill file path containing backslash separator: '${relativePath}'.`
+    );
+  }
+  if (relativePath.startsWith("/") || relativePath.endsWith("/")) {
+    throw new Error(
+      `Rejected absolute or directory skill file path: '${relativePath}'.`
+    );
+  }
+  if (/^[A-Za-z]:/.test(relativePath)) {
+    throw new Error(
+      `Rejected Windows drive-letter skill file path: '${relativePath}'.`
+    );
+  }
+
+  const segments = relativePath.split("/");
+  if (segments.length < 2) {
+    throw new Error(
+      `Skill file path '${relativePath}' must be nested under references/, templates/, or scripts/.`
+    );
+  }
+
+  for (const seg of segments) {
+    if (!seg || seg.trim().length === 0) {
+      throw new Error(`Rejected skill file path with empty segment: '${relativePath}'.`);
+    }
+    if (seg === "." || seg === ".." || seg.startsWith(".")) {
+      throw new Error(
+        `Rejected skill file path with traversal or hidden dot-segment: '${relativePath}'.`
+      );
+    }
+  }
+
+  if (!ALLOWED_PERSONAL_SKILL_DIRS.has(segments[0])) {
+    throw new Error(
+      `Skill file path '${relativePath}' must start with references/, templates/, or scripts/.`
+    );
+  }
+
+  return segments.join("/");
+}
+
+function inferSkillFileMimeType(
+  relativePath: string,
+  explicitMimeType?: string,
+  data?: Blob | ArrayBuffer | Uint8Array | string
+): string {
+  if (explicitMimeType && explicitMimeType.trim()) {
+    return explicitMimeType.trim();
+  }
+  if (typeof Blob !== "undefined" && data instanceof Blob && data.type) {
+    return data.type;
+  }
+  const lower = relativePath.toLowerCase();
+  const dotIdx = lower.lastIndexOf(".");
+  const ext = dotIdx > 0 ? lower.slice(dotIdx + 1) : "";
+  switch (ext) {
+    case "md":
+    case "markdown":
+      return "text/markdown";
+    case "py":
+      return "text/x-python";
+    case "json":
+      return "application/json";
+    case "yaml":
+    case "yml":
+      return "text/yaml";
+    case "csv":
+      return "text/csv";
+    case "tsv":
+      return "text/tab-separated-values";
+    case "txt":
+    case "log":
+      return "text/plain";
+    case "html":
+    case "htm":
+      return "text/html";
+    case "svg":
+      return "image/svg+xml";
+    case "xml":
+      return "application/xml";
+    case "sh":
+    case "bash":
+      return "text/x-shellscript";
+    case "js":
+    case "mjs":
+      return "text/javascript";
+    case "ts":
+      return "text/typescript";
+    case "sql":
+      return "text/x-sql";
+    case "toml":
+      return "application/toml";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "pdf":
+      return "application/pdf";
+    default:
+      return typeof data === "string" ? "text/plain" : "application/octet-stream";
+  }
 }
 
 export interface IndexedDBOPFSAdapterOptions {
@@ -442,6 +574,115 @@ export class IndexedDBOPFSAdapter implements WorkspaceRepository {
     await idbPut(db, DOMAIN_STORES.MESSAGES, updated);
     this.notifyChange({ type: "messages", chatId: existing.chatId });
     return updated;
+  }
+
+  async forkChat(chatId: string, upToSeq: number, title?: string): Promise<Chat> {
+    return withStorageLock(`chat-write:${chatId}`, async () => {
+      const db = await this.getDb();
+      const sourceChat = await idbGet<Chat>(db, DOMAIN_STORES.CHATS, chatId);
+      if (!sourceChat) {
+        throw new Error(`Chat '${chatId}' not found.`);
+      }
+
+      const sourceMessages = await idbGetAllByIndex<Message>(
+        db,
+        DOMAIN_STORES.MESSAGES,
+        "by_chatId",
+        chatId
+      );
+      const messagesToClone = sourceMessages
+        .filter((m) => m.seq <= upToSeq)
+        .sort((a, b) => a.seq - b.seq);
+
+      const now = new Date().toISOString();
+      const forkedChat: Chat = {
+        id: generateUuidV4(),
+        roomId: sourceChat.roomId,
+        title: title?.trim() || `${sourceChat.title} (Fork)`,
+        modelId: sourceChat.modelId,
+        attachedArtifactIds: [...(sourceChat.attachedArtifactIds ?? [])],
+        pendingApproval: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const clonedMessages: Message[] = messagesToClone.map((msg, idx) => ({
+        id: generateUuidV4(),
+        chatId: forkedChat.id,
+        seq: idx + 1,
+        role: msg.role,
+        content: msg.content,
+        reasoningContent: msg.reasoningContent,
+        model: msg.model,
+        ragOnlyMode: msg.ragOnlyMode,
+        citations: (msg.citations ?? []).map((c) => ({ ...c })),
+        toolCalls: (msg.toolCalls ?? []).map((tc) => ({
+          ...tc,
+          producedArtifactIds: tc.producedArtifactIds ? [...tc.producedArtifactIds] : undefined,
+        })),
+        attachedArtifactIds: [...(msg.attachedArtifactIds ?? [])],
+        producedArtifactIds: [...(msg.producedArtifactIds ?? [])],
+        partial: msg.partial,
+        errorMessage: msg.errorMessage,
+        createdAt: msg.createdAt,
+      }));
+
+      const tx = db.transaction(
+        [DOMAIN_STORES.CHATS, DOMAIN_STORES.MESSAGES, DOMAIN_STORES.ROOMS],
+        "readwrite"
+      );
+      tx.objectStore(DOMAIN_STORES.CHATS).put(forkedChat);
+      const msgStore = tx.objectStore(DOMAIN_STORES.MESSAGES);
+      for (const cloned of clonedMessages) {
+        msgStore.put(cloned);
+      }
+      const room = (await idbRequest(
+        tx.objectStore(DOMAIN_STORES.ROOMS).get(sourceChat.roomId)
+      )) as Room | undefined;
+      if (room) {
+        tx.objectStore(DOMAIN_STORES.ROOMS).put({ ...room, updatedAt: now });
+      }
+      await idbTransactionComplete(tx);
+
+      this.notifyChange({ type: "chats", roomId: sourceChat.roomId, chatId: forkedChat.id });
+      return forkedChat;
+    });
+  }
+
+  async truncateChatMessagesAfter(chatId: string, maxSeqInclusive: number): Promise<number> {
+    return withStorageLock(`chat-write:${chatId}`, async () => {
+      const db = await this.getDb();
+      const existingChat = await idbGet<Chat>(db, DOMAIN_STORES.CHATS, chatId);
+      if (!existingChat) {
+        throw new Error(`Chat '${chatId}' not found.`);
+      }
+
+      const existingMessages = await idbGetAllByIndex<Message>(
+        db,
+        DOMAIN_STORES.MESSAGES,
+        "by_chatId",
+        chatId
+      );
+      const toDelete = existingMessages.filter((m) => m.seq > maxSeqInclusive);
+      const now = new Date().toISOString();
+
+      const tx = db.transaction([DOMAIN_STORES.MESSAGES, DOMAIN_STORES.CHATS], "readwrite");
+      const msgStore = tx.objectStore(DOMAIN_STORES.MESSAGES);
+      for (const msg of toDelete) {
+        msgStore.delete(msg.id);
+      }
+      const updatedChat: Chat = {
+        ...existingChat,
+        pendingApproval: null,
+        updatedAt: now,
+      };
+      tx.objectStore(DOMAIN_STORES.CHATS).put(updatedChat);
+      await idbTransactionComplete(tx);
+
+      this.notifyChange({ type: "messages", roomId: existingChat.roomId, chatId });
+      this.notifyChange({ type: "chats", roomId: existingChat.roomId, chatId });
+      return toDelete.length;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -885,8 +1126,190 @@ export class IndexedDBOPFSAdapter implements WorkspaceRepository {
   }
 
   async deletePersonalSkill(skillId: string): Promise<void> {
+    await withStorageLock(`skill-write:${skillId}`, async () => {
+      const db = await this.getDb();
+      const skillFiles = await idbGetAllByIndex<PersonalSkillFile>(
+        db,
+        DOMAIN_STORES.PERSONAL_SKILL_FILES,
+        "by_skillId",
+        skillId
+      );
+
+      const tx = db.transaction(
+        [DOMAIN_STORES.PERSONAL_SKILLS, DOMAIN_STORES.PERSONAL_SKILL_FILES],
+        "readwrite"
+      );
+      tx.objectStore(DOMAIN_STORES.PERSONAL_SKILLS).delete(skillId);
+      const fileStore = tx.objectStore(DOMAIN_STORES.PERSONAL_SKILL_FILES);
+      for (const file of skillFiles) {
+        fileStore.delete(file.id);
+      }
+      await idbTransactionComplete(tx);
+    });
+    // Unreferenced binary blobs are safely reclaimed by sweepOrphanBlobs().
+    this.notifyChange({ type: "skills" });
+  }
+
+  async listPersonalSkillFiles(skillId: string): Promise<PersonalSkillFile[]> {
     const db = await this.getDb();
-    await idbDelete(db, DOMAIN_STORES.PERSONAL_SKILLS, skillId);
+    const files = await idbGetAllByIndex<PersonalSkillFile>(
+      db,
+      DOMAIN_STORES.PERSONAL_SKILL_FILES,
+      "by_skillId",
+      skillId
+    );
+    return files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  }
+
+  async savePersonalSkillFile(input: SavePersonalSkillFileInput): Promise<PersonalSkillFile> {
+    const canonicalPath = validatePersonalSkillRelativePath(input.relativePath);
+    const bytes = await toUint8Array(input.data);
+
+    if (bytes.byteLength > SKILL_FILE_LIMITS.MAX_FILE_BYTES) {
+      throw new Error(
+        `Skill file '${canonicalPath}' (${bytes.byteLength} bytes) exceeds the 1 MB per-file limit.`
+      );
+    }
+
+    const sha256 = await sha256Hex(bytes);
+    const mimeType = inferSkillFileMimeType(canonicalPath, input.mimeType, input.data);
+
+    return withStorageLock(`skill-write:${input.skillId}`, async () => {
+      const db = await this.getDb();
+      const existingFiles = await idbGetAllByIndex<PersonalSkillFile>(
+        db,
+        DOMAIN_STORES.PERSONAL_SKILL_FILES,
+        "by_skillId",
+        input.skillId
+      );
+      const existing = existingFiles.find((f) => f.relativePath === canonicalPath);
+      const otherBytes = existingFiles.reduce(
+        (sum, f) => (f.relativePath === canonicalPath ? sum : sum + f.sizeBytes),
+        0
+      );
+
+      if (otherBytes + bytes.byteLength > SKILL_FILE_LIMITS.MAX_BUNDLE_BYTES) {
+        throw new Error(
+          `Skill bundle size (${otherBytes + bytes.byteLength} bytes) exceeds the 5 MB per-skill limit.`
+        );
+      }
+
+      const blobKey = blobKeyForHash(sha256);
+      this.inFlightBlobKeys.add(blobKey);
+
+      try {
+        // CRITICAL: Always write binary blob BEFORE committing IndexedDB metadata.
+        const alreadyStored = await this.binaryStore.exists(blobKey);
+        if (!alreadyStored) {
+          await this.binaryStore.write(blobKey, bytes);
+        }
+
+        const now = new Date().toISOString();
+        const record: PersonalSkillFile = {
+          id: existing?.id ?? generateUuidV4(),
+          skillId: input.skillId,
+          relativePath: canonicalPath,
+          mimeType,
+          sha256,
+          sizeBytes: bytes.byteLength,
+          executableInPyodide:
+            canonicalPath.startsWith("scripts/") && canonicalPath.toLowerCase().endsWith(".py"),
+          updatedAt: now,
+        };
+
+        const tx = db.transaction(
+          [DOMAIN_STORES.PERSONAL_SKILL_FILES, DOMAIN_STORES.PERSONAL_SKILLS],
+          "readwrite"
+        );
+        tx.objectStore(DOMAIN_STORES.PERSONAL_SKILL_FILES).put(record);
+        const skill = (await idbRequest(
+          tx.objectStore(DOMAIN_STORES.PERSONAL_SKILLS).get(input.skillId)
+        )) as PersonalSkill | undefined;
+        if (skill) {
+          tx.objectStore(DOMAIN_STORES.PERSONAL_SKILLS).put({ ...skill, updatedAt: now });
+        }
+        await idbTransactionComplete(tx);
+
+        this.notifyChange({ type: "skills" });
+        return record;
+      } finally {
+        this.inFlightBlobKeys.delete(blobKey);
+      }
+    });
+  }
+
+  async readPersonalSkillFileBlob(skillId: string, relativePath: string): Promise<Blob | null> {
+    const canonicalPath = validatePersonalSkillRelativePath(relativePath);
+    const db = await this.getDb();
+    const matches = await idbGetAllByIndex<PersonalSkillFile>(
+      db,
+      DOMAIN_STORES.PERSONAL_SKILL_FILES,
+      "by_skill_path",
+      [skillId, canonicalPath]
+    );
+    const record = matches[0];
+    if (!record) {
+      return null;
+    }
+    const bytes = await this.binaryStore.read(blobKeyForHash(record.sha256));
+    if (!bytes) {
+      return null;
+    }
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return new Blob([copy.buffer], {
+      type: record.mimeType || "application/octet-stream",
+    });
+  }
+
+  async readPersonalSkillFileText(skillId: string, relativePath: string): Promise<string | null> {
+    const canonicalPath = validatePersonalSkillRelativePath(relativePath);
+    const db = await this.getDb();
+    const matches = await idbGetAllByIndex<PersonalSkillFile>(
+      db,
+      DOMAIN_STORES.PERSONAL_SKILL_FILES,
+      "by_skill_path",
+      [skillId, canonicalPath]
+    );
+    const record = matches[0];
+    if (!record) {
+      return null;
+    }
+    const bytes = await this.binaryStore.read(blobKeyForHash(record.sha256));
+    if (!bytes) {
+      return null;
+    }
+    return textDecoder.decode(bytes);
+  }
+
+  async deletePersonalSkillFile(skillId: string, relativePath: string): Promise<void> {
+    const canonicalPath = validatePersonalSkillRelativePath(relativePath);
+    await withStorageLock(`skill-write:${skillId}`, async () => {
+      const db = await this.getDb();
+      const matches = await idbGetAllByIndex<PersonalSkillFile>(
+        db,
+        DOMAIN_STORES.PERSONAL_SKILL_FILES,
+        "by_skill_path",
+        [skillId, canonicalPath]
+      );
+      const record = matches[0];
+      if (!record) {
+        return;
+      }
+      const now = new Date().toISOString();
+      const tx = db.transaction(
+        [DOMAIN_STORES.PERSONAL_SKILL_FILES, DOMAIN_STORES.PERSONAL_SKILLS],
+        "readwrite"
+      );
+      tx.objectStore(DOMAIN_STORES.PERSONAL_SKILL_FILES).delete(record.id);
+      const skill = (await idbRequest(
+        tx.objectStore(DOMAIN_STORES.PERSONAL_SKILLS).get(skillId)
+      )) as PersonalSkill | undefined;
+      if (skill) {
+        tx.objectStore(DOMAIN_STORES.PERSONAL_SKILLS).put({ ...skill, updatedAt: now });
+      }
+      await idbTransactionComplete(tx);
+    });
     this.notifyChange({ type: "skills" });
   }
 
@@ -977,9 +1400,12 @@ export class IndexedDBOPFSAdapter implements WorkspaceRepository {
   async sweepOrphanBlobs(): Promise<number> {
     return withStorageLock("orphan-gc", async () => {
       const db = await this.getDb();
-      const [artifacts, versions, allKeys] = await Promise.all([
+      const [artifacts, versions, skillFiles, allKeys] = await Promise.all([
         idbGetAll<Artifact>(db, DOMAIN_STORES.ARTIFACTS),
         idbGetAll<ArtifactVersion>(db, DOMAIN_STORES.ARTIFACT_VERSIONS),
+        db.objectStoreNames.contains(DOMAIN_STORES.PERSONAL_SKILL_FILES)
+          ? idbGetAll<PersonalSkillFile>(db, DOMAIN_STORES.PERSONAL_SKILL_FILES)
+          : Promise.resolve([] as PersonalSkillFile[]),
         this.binaryStore.list(),
       ]);
 
@@ -992,6 +1418,9 @@ export class IndexedDBOPFSAdapter implements WorkspaceRepository {
         if (art.hasThumbnail) {
           referencedKeys.add(thumbKeyForArtifact(art.id));
         }
+      }
+      for (const skillFile of skillFiles) {
+        referencedKeys.add(blobKeyForHash(skillFile.sha256));
       }
 
       let deletedCount = 0;

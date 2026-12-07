@@ -7,7 +7,7 @@
  */
 
 export const DB_NAME = "ai-workbench-v1";
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 /** Domain stores belonging to WorkspaceRepository. */
 export const DOMAIN_STORES = {
@@ -18,6 +18,7 @@ export const DOMAIN_STORES = {
   ARTIFACT_VERSIONS: "artifactVersions",
   PINNED_DOCS: "pinnedDocs",
   PERSONAL_SKILLS: "personalSkills",
+  PERSONAL_SKILL_FILES: "personalSkillFiles",
   PERSONAL_MCP_SERVERS: "personalMcpServers",
   /** Fallback binary store used transparently when OPFS is unavailable (private mode / jsdom). */
   FALLBACK_BLOBS: "fallbackBlobs",
