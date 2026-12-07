@@ -1,26 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { runAgentTurn } from "../agent/agentLoop";
 import { computeContextBudget, type ContextBudgetSnapshot } from "../agent/contextBudget";
+import * as skillsModule from "../agent/skills";
 import { useWorkbench } from "../context/WorkbenchContext";
-import type {
-  Artifact,
-  Chat,
-  Citation,
-  DiscoveredModel,
-  Message,
-  PendingApproval,
-  PinnedDoc,
-  Room,
+import { ingestUploadedFile } from "../storage/mediaPipeline";
+import {
+  GatewayHttpError,
+  type Artifact,
+  type Chat,
+  type Citation,
+  type DiscoveredModel,
+  type Message,
+  type PendingApproval,
+  type PersonalSkill,
+  type PinnedDoc,
+  type Room,
 } from "../types/contracts";
 import { copyTextToClipboard, formatChatAsShareableSummary } from "../utils/exportCopy";
 import { formatTokenCount } from "../utils/format";
 import { ApprovalCard } from "./ApprovalCard";
+import { WORKBENCH_INSERT_SKILL_EVENT } from "./CommandPalette";
 import {
   AlertTriangleIcon,
   CheckIcon,
   CloseIcon,
   CopyIcon,
   CpuIcon,
+  EditIcon,
   KeyIcon,
   PaperclipIcon,
   PlayIcon,
@@ -34,6 +40,71 @@ import {
 import { SafeMarkdown } from "./SafeMarkdown";
 import { SandboxTerminalPanel } from "./SandboxTerminalPanel";
 
+type TurnErrorKind = "token_expired" | "rate_limited" | "context_length" | "aborted" | "generic";
+
+type ExtendedAgentTurnOptions = Parameters<typeof runAgentTurn>[0] & {
+  skipAppendUserMessage?: boolean;
+};
+
+type ExtendedAgentTurnResult = Awaited<ReturnType<typeof runAgentTurn>> & {
+  errorKind?: TurnErrorKind;
+  retryAfterSeconds?: number;
+  errorMessage?: string;
+  triggeredSkillSlugs?: string[];
+};
+
+type SkillsModuleWithExtras = typeof skillsModule & {
+  extractSlashSkillTriggers?: (prompt: string) => string[];
+};
+
+function fallbackExtractSlashSkillTriggers(prompt: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const regex = /(?:^|\s)\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?=\s|$|[.,!?;:])/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(prompt)) !== null) {
+    const slug = match[1].toLowerCase();
+    if (!seen.has(slug)) {
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+function extractTriggeredSlugs(prompt: string): string[] {
+  const fn = (skillsModule as SkillsModuleWithExtras).extractSlashSkillTriggers;
+  if (typeof fn === "function") {
+    return fn(prompt);
+  }
+  return fallbackExtractSlashSkillTriggers(prompt);
+}
+
+interface SlashSkillOption {
+  slug: string;
+  name: string;
+  description: string;
+  scope: "org" | "personal";
+}
+
+interface ActiveSlashMatch {
+  startIndex: number; // index of the `/` character
+  endIndex: number; // cursor position
+  query: string;
+}
+
+function detectActiveSlashToken(text: string, cursorPos: number): ActiveSlashMatch | null {
+  const beforeCursor = text.slice(0, cursorPos);
+  const match = /(^|\s)\/([a-zA-Z0-9_-]*)$/.exec(beforeCursor);
+  if (!match) return null;
+  const slashIndex = match.index + match[1].length;
+  return {
+    startIndex: slashIndex,
+    endIndex: cursorPos,
+    query: match[2].toLowerCase(),
+  };
+}
+
 interface ChatPaneProps {
   room: Room;
   chat: Chat | null;
@@ -42,8 +113,12 @@ interface ChatPaneProps {
   attachedArtifactIds: string[];
   initialPrompt?: string;
   onToggleAttachArtifact: (artifactId: string) => void;
+  onAttachArtifact?: (artifactId: string) => void;
+  onArtifactsChanged?: () => void;
   onClearAttachments: () => void;
   onCreateFirstChat: (title?: string) => Promise<Chat | null>;
+  onChatForked?: (forkedChat: Chat) => void;
+  onNewChat?: () => void;
   onRoomUpdated: (room: Room) => void;
   onCitationClick: (citation: Citation) => void;
   onArtifactProduced: (artifact: Artifact) => void;
@@ -58,8 +133,12 @@ export function ChatPane({
   attachedArtifactIds,
   initialPrompt,
   onToggleAttachArtifact,
+  onAttachArtifact,
+  onArtifactsChanged,
   onClearAttachments,
   onCreateFirstChat,
+  onChatForked,
+  onNewChat,
   onRoomUpdated,
   onCitationClick,
   onArtifactProduced,
@@ -91,12 +170,29 @@ export function ChatPane({
   const [pausedReason, setPausedReason] = useState<
     "max_steps" | "token_expired" | "aborted" | "error" | null
   >(null);
+  const [errorKind, setErrorKind] = useState<TurnErrorKind | null>(null);
+  const [retryCountdown, setRetryCountdown] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastUserPrompt, setLastUserPrompt] = useState<string>("");
 
   const [input, setInput] = useState(initialPrompt || "");
+  const [cursorPos, setCursorPos] = useState<number>((initialPrompt || "").length);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [budget, setBudget] = useState<ContextBudgetSnapshot | null>(null);
+
+  // Slash skill autocomplete state
+  const [personalSkills, setPersonalSkills] = useState<PersonalSkill[]>([]);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+
+  // Clipboard image paste state
+  const [pastingImage, setPastingImage] = useState(false);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+
+  // Inline Edit & Regenerate + Fork Chat state
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState<string>("");
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
 
   const [liveApproval, setLiveApproval] = useState<PendingApproval | null>(null);
   const approvalResolverRef = useRef<((decision: "approved" | "denied") => void) | null>(null);
@@ -108,14 +204,124 @@ export function ChatPane({
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const consumedInitialPromptRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (initialPrompt && consumedInitialPromptRef.current !== initialPrompt) {
       consumedInitialPromptRef.current = initialPrompt;
       setInput(initialPrompt);
+      setCursorPos(initialPrompt.length);
     }
   }, [initialPrompt]);
+
+  // Load personal skills for deterministic /skill-name autocomplete
+  useEffect(() => {
+    let cancelled = false;
+    if (!repo?.listPersonalSkills) return;
+    void repo
+      .listPersonalSkills()
+      .then((list) => {
+        if (!cancelled) setPersonalSkills(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [repo, workspaceVersion]);
+
+  // Listen for Cmd/Ctrl+K Command Palette skill insertions
+  useEffect(() => {
+    const handleInsertSkill = (ev: Event) => {
+      const slug = (ev as CustomEvent<{ slug?: string }>).detail?.slug;
+      if (!slug) return;
+      const token = `/${slug} `;
+      setInput((prev) => {
+        const prefix = prev && !/\s$/.test(prev) ? `${prev} ` : prev;
+        const next = `${prefix}${token}`;
+        setCursorPos(next.length);
+        return next;
+      });
+      setSlashDismissed(true);
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    };
+    window.addEventListener(WORKBENCH_INSERT_SKILL_EVENT, handleInsertSkill);
+    return () => window.removeEventListener(WORKBENCH_INSERT_SKILL_EVENT, handleInsertSkill);
+  }, []);
+
+  // Live countdown timer for 429 rate-limit recovery banner
+  useEffect(() => {
+    if (errorKind !== "rate_limited" || retryCountdown <= 0) return;
+    const timer = window.setInterval(() => {
+      setRetryCountdown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [errorKind, retryCountdown]);
+
+  const availableSlashSkills: SlashSkillOption[] = useMemo(() => {
+    const seen = new Set<string>();
+    const list: SlashSkillOption[] = [];
+    for (const s of personalSkills) {
+      const key = s.slug.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        slug: s.slug.trim(),
+        name: s.name || s.slug,
+        description: s.description || "",
+        scope: "personal",
+      });
+    }
+    for (const s of catalog.skills) {
+      const key = s.slug.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        slug: s.slug.trim(),
+        name: s.name || s.slug,
+        description: s.description || "",
+        scope: "org",
+      });
+    }
+    return list;
+  }, [catalog.skills, personalSkills]);
+
+  const activeSlashMatch = useMemo(
+    () => (slashDismissed ? null : detectActiveSlashToken(input, cursorPos)),
+    [input, cursorPos, slashDismissed]
+  );
+
+  const filteredSlashSkills = useMemo(() => {
+    if (!activeSlashMatch) return [];
+    const q = activeSlashMatch.query;
+    return availableSlashSkills
+      .filter(
+        (s) =>
+          !q ||
+          s.slug.toLowerCase().includes(q) ||
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q)
+      )
+      .sort((a, b) => {
+        if (!q) return a.slug.localeCompare(b.slug);
+        const aPrefix = a.slug.toLowerCase().startsWith(q) ? 0 : 1;
+        const bPrefix = b.slug.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+        return a.slug.localeCompare(b.slug);
+      })
+      .slice(0, 8);
+  }, [activeSlashMatch, availableSlashSkills]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [activeSlashMatch?.query, activeSlashMatch?.startIndex]);
+
+  const detectedDraftSkills = useMemo(() => {
+    const slugs = extractTriggeredSlugs(input);
+    if (slugs.length === 0) return [];
+    const known = new Set(availableSlashSkills.map((s) => s.slug.toLowerCase()));
+    return slugs.filter((s) => known.has(s.toLowerCase()));
+  }, [availableSlashSkills, input]);
 
   const activeModel: DiscoveredModel = useMemo(() => {
     const chatModel = chat?.modelId ? models.find((m) => m.id === chat.modelId) : undefined;
@@ -129,6 +335,7 @@ export function ChatPane({
       supportsVision: catalog.models.default_capabilities.supports_vision,
       supportsTools: catalog.models.default_capabilities.supports_tools,
       supportsReasoning: catalog.models.default_capabilities.supports_reasoning,
+      supportsStreamUsage: catalog.models.default_capabilities.supports_stream_usage ?? false,
       recommended: false,
       source: "catalog",
     };
@@ -158,7 +365,11 @@ export function ChatPane({
     setLiveApproval(null);
     approvalResolverRef.current = null;
     setPausedReason(null);
+    setErrorKind(null);
+    setRetryCountdown(0);
     setErrorMessage(null);
+    setEditingMessageId(null);
+    setEditingDraft("");
 
     if (!chat?.id) {
       setMessages([]);
@@ -245,7 +456,11 @@ export function ChatPane({
     }
   }
 
-  async function executeTurn(promptText: string, clearComposerOnStart: boolean) {
+  async function executeTurn(
+    promptText: string,
+    clearComposerOnStart: boolean,
+    turnExtras?: { skipAppendUserMessage?: boolean }
+  ) {
     const cleaned = promptText.trim();
     if (!cleaned || streaming) return;
 
@@ -263,9 +478,13 @@ export function ChatPane({
     setLastUserPrompt(cleaned);
     if (clearComposerOnStart) {
       setInput("");
+      setCursorPos(0);
     }
     setAttachMenuOpen(false);
+    setSlashDismissed(true);
     setErrorMessage(null);
+    setErrorKind(null);
+    setRetryCountdown(0);
     setPausedReason(null);
     setStreaming(true);
     setDraftAssistant({
@@ -287,7 +506,7 @@ export function ChatPane({
     abortRef.current = controller;
 
     try {
-      const result = await runAgentTurn({
+      const turnOpts: ExtendedAgentTurnOptions = {
         room,
         chat: activeChat,
         userPrompt: cleaned,
@@ -302,6 +521,7 @@ export function ChatPane({
         attachedArtifactIds: [...attachedArtifactIds],
         maxSteps: 8,
         signal: controller.signal,
+        ...(turnExtras?.skipAppendUserMessage ? { skipAppendUserMessage: true } : {}),
         onAssistantDraft: (draft) => {
           setDraftAssistant((prev) => ({
             ...prev,
@@ -323,23 +543,56 @@ export function ChatPane({
         onTokenExpired: () => {
           markTokenExpired();
           setPausedReason("token_expired");
+          setErrorKind("token_expired");
           // Restore unsent draft if composer was cleared so user never loses text
           if (clearComposerOnStart) {
             setInput((curr) => curr || cleaned);
           }
         },
-      });
+      };
+
+      const result = (await runAgentTurn(turnOpts)) as ExtendedAgentTurnResult;
 
       setBudget(result.budget);
-      if (result.pausedReason) {
-        setPausedReason(result.pausedReason);
-        if (result.pausedReason === "token_expired") {
-          markTokenExpired();
+      const resolvedErrText =
+        result.errorMessage || result.assistantMessage?.errorMessage || null;
+
+      if (result.pausedReason || result.errorKind) {
+        if (result.pausedReason) {
+          setPausedReason(result.pausedReason);
+        }
+        const kind: TurnErrorKind | null =
+          result.errorKind ??
+          (result.pausedReason === "token_expired"
+            ? "token_expired"
+            : result.pausedReason === "aborted"
+            ? "aborted"
+            : result.pausedReason === "error"
+            ? "generic"
+            : null);
+        setErrorKind(kind);
+
+        if (kind === "token_expired") {
+          markTokenExpired(resolvedErrText ?? undefined);
           if (clearComposerOnStart) {
             setInput((curr) => curr || cleaned);
           }
-        } else if (result.pausedReason === "error" && result.assistantMessage.errorMessage) {
-          setErrorMessage(result.assistantMessage.errorMessage);
+        } else if (kind === "rate_limited") {
+          const secs =
+            typeof result.retryAfterSeconds === "number" && Number.isFinite(result.retryAfterSeconds)
+              ? Math.max(1, Math.ceil(result.retryAfterSeconds))
+              : 30;
+          setRetryCountdown(secs);
+          setErrorMessage(
+            resolvedErrText || `Upstream LLM gateway returned HTTP 429 (rate limited).`
+          );
+        } else if (kind === "context_length") {
+          setErrorMessage(
+            resolvedErrText ||
+              "Prompt and attached context exceed the selected model's maximum context window."
+          );
+        } else if (result.pausedReason === "error" && resolvedErrText) {
+          setErrorMessage(resolvedErrText);
         }
       } else {
         onClearAttachments();
@@ -351,14 +604,37 @@ export function ChatPane({
     } catch (err) {
       if (!controller.signal.aborted) {
         const msg = err instanceof Error ? err.message : "Agent turn interrupted unexpectedly.";
-        if (/401|403|token/i.test(msg)) {
+        if (err instanceof GatewayHttpError && err.status === 429) {
+          setPausedReason("error");
+          setErrorKind("rate_limited");
+          setRetryCountdown(
+            typeof err.retryAfterSeconds === "number" && Number.isFinite(err.retryAfterSeconds)
+              ? Math.max(1, Math.ceil(err.retryAfterSeconds))
+              : 30
+          );
+          setErrorMessage(err.detail || msg);
+        } else if (
+          (err instanceof GatewayHttpError &&
+            err.status === 400 &&
+            (err.isContextLengthError ||
+              /context.?length|maximum context|too many tokens|prompt is too long/i.test(
+                err.detail
+              ))) ||
+          /context_length_exceeded|maximum context length|exceeds the maximum context/i.test(msg)
+        ) {
+          setPausedReason("error");
+          setErrorKind("context_length");
+          setErrorMessage(err instanceof GatewayHttpError ? err.detail : msg);
+        } else if (/401|403|token/i.test(msg)) {
           markTokenExpired(msg);
           setPausedReason("token_expired");
+          setErrorKind("token_expired");
           if (clearComposerOnStart) {
             setInput((curr) => curr || cleaned);
           }
         } else {
           setPausedReason("error");
+          setErrorKind("generic");
           setErrorMessage(msg);
         }
         const refreshed = await repo.listMessages(activeChat.id).catch(() => []);
@@ -372,6 +648,140 @@ export function ChatPane({
       setLiveApproval(null);
       approvalResolverRef.current = null;
       setStreaming(false);
+    }
+  }
+
+  function handleInsertSlashOption(option: SlashSkillOption) {
+    if (!activeSlashMatch) return;
+    const before = input.slice(0, activeSlashMatch.startIndex);
+    const after = input.slice(activeSlashMatch.endIndex);
+    const insertion = `/${option.slug} `;
+    const nextValue = `${before}${insertion}${after}`;
+    const nextCursor = before.length + insertion.length;
+    setInput(nextValue);
+    setCursorPos(nextCursor);
+    setSlashDismissed(true);
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }
+
+  async function handleComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+
+    const imageBlobs: Blob[] = [];
+    if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (blob) imageBlobs.push(blob);
+        }
+      }
+    }
+    if (imageBlobs.length === 0 && clipboard.files && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        if (file.type.startsWith("image/")) {
+          imageBlobs.push(file);
+        }
+      }
+    }
+
+    if (imageBlobs.length === 0) return;
+
+    e.preventDefault();
+    setPastingImage(true);
+    setPasteNotice(null);
+
+    try {
+      const baseTs = Date.now();
+      const uploadedNames: string[] = [];
+      for (let i = 0; i < imageBlobs.length; i += 1) {
+        const blob = imageBlobs[i];
+        const filename =
+          imageBlobs.length === 1
+            ? `pasted-screenshot-${baseTs}.png`
+            : `pasted-screenshot-${baseTs}-${i + 1}.png`;
+        const imageFile = new File([blob], filename, {
+          type: blob.type || "image/png",
+        });
+        const artifact = await ingestUploadedFile(repo, searchManager, {
+          roomId: room.id,
+          file: imageFile,
+        });
+        uploadedNames.push(artifact.name);
+        if (onAttachArtifact) {
+          onAttachArtifact(artifact.id);
+        } else if (!attachedArtifactIds.includes(artifact.id)) {
+          onToggleAttachArtifact(artifact.id);
+        }
+      }
+      onArtifactsChanged?.();
+      setPasteNotice(
+        `Attached ${uploadedNames.join(", ")} as Room Artifact${uploadedNames.length > 1 ? "s" : ""}.`
+      );
+      window.setTimeout(() => setPasteNotice(null), 3500);
+    } catch (err) {
+      setErrorKind("generic");
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to ingest pasted screenshot image."
+      );
+    } finally {
+      setPastingImage(false);
+    }
+  }
+
+  function handleStartEditMessage(msg: Message) {
+    if (streaming) return;
+    setEditingMessageId(msg.id);
+    setEditingDraft(msg.content);
+  }
+
+  async function handleSaveAndRegenerate(msg: Message) {
+    if (!chat || streaming) return;
+    const cleaned = editingDraft.trim();
+    if (!cleaned) return;
+
+    setEditingMessageId(null);
+    setEditingDraft("");
+    setErrorMessage(null);
+    setErrorKind(null);
+
+    try {
+      if (repo.truncateChatMessagesAfter) {
+        await repo.truncateChatMessagesAfter(chat.id, msg.seq);
+      }
+      await repo.updateMessage(msg.id, { content: cleaned });
+      const refreshed = await repo.listMessages(chat.id);
+      refreshed.sort((a, b) => a.seq - b.seq);
+      setMessages(refreshed);
+      await executeTurn(cleaned, false, { skipAppendUserMessage: true });
+    } catch (err) {
+      setErrorKind("generic");
+      setErrorMessage(err instanceof Error ? err.message : "Failed to edit and regenerate turn.");
+    }
+  }
+
+  async function handleForkFromMessage(msg: Message) {
+    if (!chat || streaming) return;
+    if (!repo.forkChat) {
+      setErrorKind("generic");
+      setErrorMessage("Chat forking is not supported by the active repository adapter.");
+      return;
+    }
+    setForkingMessageId(msg.id);
+    try {
+      const forked = await repo.forkChat(chat.id, msg.seq);
+      onChatForked?.(forked);
+    } catch (err) {
+      setErrorKind("generic");
+      setErrorMessage(err instanceof Error ? err.message : "Failed to fork chat.");
+    } finally {
+      setForkingMessageId(null);
     }
   }
 
@@ -572,7 +982,9 @@ export function ChatPane({
       </div>
 
       {/* Inline Token Expired — Update Token & Retry Banner */}
-      {(pausedReason === "token_expired" || llmConnectionState === "expired") && (
+      {(pausedReason === "token_expired" ||
+        errorKind === "token_expired" ||
+        llmConnectionState === "expired") && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
@@ -599,6 +1011,95 @@ export function ChatPane({
                 disabled={streaming}
                 onClick={() => void executeTurn(lastUserPrompt, false)}
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                <RefreshIcon className="h-3.5 w-3.5" />
+                <span>Retry</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Inline 429 Rate-Limited Banner with Live Countdown */}
+      {errorKind === "rate_limited" && (
+        <div
+          role="alert"
+          data-error-kind="rate_limited"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangleIcon className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              <strong>
+                {retryCountdown > 0
+                  ? `Rate limited — retry in ${retryCountdown}s`
+                  : "Rate limited — ready to retry"}
+              </strong>
+              {errorMessage ? ` · ${errorMessage}` : ""}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {lastUserPrompt && (
+              <button
+                type="button"
+                disabled={streaming}
+                onClick={() => void executeTurn(lastUserPrompt, false)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+              >
+                <RefreshIcon className="h-3.5 w-3.5" />
+                <span>{retryCountdown > 0 ? `Retry (${retryCountdown}s)` : "Retry"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Inline 400 Context Window Exceeded Banner */}
+      {errorKind === "context_length" && (
+        <div
+          role="alert"
+          data-error-kind="context_length"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs text-rose-950"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangleIcon className="h-4 w-4 shrink-0 text-rose-600" />
+            <span>
+              <strong>
+                Context window exceeded — trim older turns or detach an artifact
+              </strong>
+              {errorMessage ? ` · ${errorMessage}` : ""}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {attachedArtifactIds.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearAttachments}
+                className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+              >
+                Detach Artifacts ({attachedArtifactIds.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setErrorKind(null);
+                setErrorMessage(null);
+                if (onNewChat) {
+                  onNewChat();
+                } else {
+                  void onCreateFirstChat("Fresh Chat");
+                }
+              }}
+              className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-700"
+            >
+              Start Fresh Chat
+            </button>
+            {lastUserPrompt && !streaming && (
+              <button
+                type="button"
+                onClick={() => void executeTurn(lastUserPrompt, false)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
               >
                 <RefreshIcon className="h-3.5 w-3.5" />
                 <span>Retry</span>
@@ -682,35 +1183,99 @@ export function ChatPane({
                     )}
                   </div>
 
-                  {msg.content && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyMessage(msgId, msg.content || "")}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
-                        isUser
-                          ? "text-indigo-100 hover:bg-indigo-500"
-                          : "text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                      }`}
-                      aria-label="Copy message"
-                    >
-                      {copiedId === msgId ? (
-                        <>
-                          <CheckIcon className="h-3 w-3 text-emerald-400" />
-                          <span>Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <CopyIcon className="h-3 w-3" />
-                          <span>Copy</span>
-                        </>
-                      )}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1">
+                    {!isDraft && !streaming && isUser && chat && typeof msg.seq === "number" && (
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditMessage(msg as Message)}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-indigo-100 transition hover:bg-indigo-500"
+                        aria-label="Edit message"
+                        title="Edit & regenerate from this message"
+                      >
+                        <EditIcon className="h-3 w-3" />
+                        <span>Edit</span>
+                      </button>
+                    )}
+
+                    {!isDraft && !streaming && chat && typeof msg.seq === "number" && (
+                      <button
+                        type="button"
+                        disabled={forkingMessageId === msgId}
+                        onClick={() => void handleForkFromMessage(msg as Message)}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition disabled:opacity-50 ${
+                          isUser
+                            ? "text-indigo-100 hover:bg-indigo-500"
+                            : "text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        }`}
+                        aria-label="Fork chat from here"
+                        title="Fork chat from here (clones turns 1..k into a new chat)"
+                      >
+                        <span>{forkingMessageId === msgId ? "Forking..." : "Fork"}</span>
+                      </button>
+                    )}
+
+                    {msg.content && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMessage(msgId, msg.content || "")}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          isUser
+                            ? "text-indigo-100 hover:bg-indigo-500"
+                            : "text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        }`}
+                        aria-label="Copy message"
+                      >
+                        {copiedId === msgId ? (
+                          <>
+                            <CheckIcon className="h-3 w-3 text-emerald-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <CopyIcon className="h-3 w-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {isUser ? (
                   <div>
-                    <p className="whitespace-pre-wrap text-sm leading-relaxed">{msg.content}</p>
+                    {editingMessageId === msgId ? (
+                      <div className="space-y-2">
+                        <textarea
+                          rows={3}
+                          value={editingDraft}
+                          onChange={(e) => setEditingDraft(e.target.value)}
+                          aria-label="Edit user message"
+                          className="w-full rounded-lg border border-indigo-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-400 focus:outline-none"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMessageId(null);
+                              setEditingDraft("");
+                            }}
+                            className="rounded-md bg-indigo-500/70 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!editingDraft.trim()}
+                            onClick={() => void handleSaveAndRegenerate(msg as Message)}
+                            className="rounded-md bg-white px-3 py-1 text-xs font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50 disabled:opacity-50"
+                          >
+                            Save &amp; Regenerate
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="whitespace-pre-wrap text-sm leading-relaxed">{msg.content}</p>
+                    )}
                     {attachedIds.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {attachedIds.map((aid) => (
@@ -728,13 +1293,22 @@ export function ChatPane({
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {/* Collapsible Reasoning Block */}
+                    {/* Collapsible Thinking Disclosure Panel (delta.reasoning_content & <think> streams) */}
                     {msg.reasoningContent && (
-                      <details className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                        <summary className="cursor-pointer font-semibold text-slate-700">
-                          Reasoning Trace
+                      <details
+                        data-testid="thinking-panel"
+                        className="rounded-lg border border-violet-200/80 bg-violet-50/50 px-3 py-2 text-xs text-slate-700"
+                      >
+                        <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-semibold text-violet-900">
+                          <span className="inline-flex items-center gap-1.5">
+                            <SparklesIcon className="h-3.5 w-3.5 text-violet-600" />
+                            <span>{isDraft ? "Thinking..." : "Thinking"}</span>
+                          </span>
+                          <span className="font-mono text-[10px] font-normal text-violet-700/80">
+                            {msg.reasoningContent.length} chars
+                          </span>
                         </summary>
-                        <p className="mt-1.5 whitespace-pre-wrap font-mono text-[11px] leading-relaxed">
+                        <p className="mt-2 whitespace-pre-wrap border-t border-violet-200/60 pt-2 font-mono text-[11px] leading-relaxed text-slate-700">
                           {msg.reasoningContent}
                         </p>
                       </details>
@@ -918,7 +1492,11 @@ export function ChatPane({
           </div>
         )}
 
-        {errorMessage && pausedReason !== "token_expired" && (
+        {errorMessage &&
+          pausedReason !== "token_expired" &&
+          errorKind !== "token_expired" &&
+          errorKind !== "rate_limited" &&
+          errorKind !== "context_length" && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
             <span>{errorMessage}</span>
             {lastUserPrompt && !streaming && (
@@ -938,8 +1516,81 @@ export function ChatPane({
       </div>
 
       {/* Composer */}
-      <div className="border-t border-slate-200 bg-white px-4 py-3">
+      <div className="relative border-t border-slate-200 bg-white px-4 py-3">
         <form onSubmit={(e) => void handleFormSubmit(e)} className="space-y-2">
+          {/* Deterministic /skill-name Autocomplete Floating Dropdown */}
+          {activeSlashMatch && filteredSlashSkills.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Skill slash autocomplete"
+              className="absolute bottom-full left-4 right-4 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
+            >
+              <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                <span>Insert Skill Trigger (/skill-name)</span>
+                <span>Tab / Enter to select</span>
+              </div>
+              {filteredSlashSkills.map((opt, idx) => {
+                const selected = idx === slashActiveIndex;
+                return (
+                  <button
+                    key={`${opt.scope}:${opt.slug}`}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleInsertSlashOption(opt);
+                    }}
+                    onMouseEnter={() => setSlashActiveIndex(idx)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                      selected
+                        ? "bg-indigo-50 text-indigo-950 ring-1 ring-inset ring-indigo-200"
+                        : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-indigo-700">/{opt.slug}</span>
+                      <span className="ml-2 text-slate-600">{opt.name}</span>
+                      {opt.description && (
+                        <p className="truncate text-[11px] text-slate-500">{opt.description}</p>
+                      )}
+                    </div>
+                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                      {opt.scope === "org" ? "Org" : "Personal"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Clipboard Paste Feedback or Active /skill-name Trigger Badges */}
+          {(pastingImage || pasteNotice || detectedDraftSkills.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {pastingImage && (
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-600" />
+                  <span>Ingesting pasted screenshot...</span>
+                </span>
+              )}
+              {pasteNotice && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 ring-1 ring-emerald-200">
+                  <CheckIcon className="h-3 w-3" />
+                  <span>{pasteNotice}</span>
+                </span>
+              )}
+              {detectedDraftSkills.map((slug) => (
+                <span
+                  key={slug}
+                  className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 font-mono font-semibold text-violet-700 ring-1 ring-violet-200"
+                  title="This skill will be deterministically loaded on this turn"
+                >
+                  <span>/{slug}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
           {/* Attached Artifacts Chips */}
           {attachedArtifactIds.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1015,10 +1666,47 @@ export function ChatPane({
             </button>
 
             <textarea
+              ref={composerRef}
               rows={2}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                setSlashDismissed(false);
+              }}
+              onSelect={(e) => {
+                const target = e.currentTarget;
+                setCursorPos(target.selectionStart ?? target.value.length);
+              }}
+              onPaste={(e) => void handleComposerPaste(e)}
               onKeyDown={(e) => {
+                if (activeSlashMatch && filteredSlashSkills.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashActiveIndex((prev) => (prev + 1) % filteredSlashSkills.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashActiveIndex(
+                      (prev) => (prev - 1 + filteredSlashSkills.length) % filteredSlashSkills.length
+                    );
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                    e.preventDefault();
+                    const picked = filteredSlashSkills[slashActiveIndex] ?? filteredSlashSkills[0];
+                    if (picked) {
+                      handleInsertSlashOption(picked);
+                    }
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSlashDismissed(true);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleFormSubmit(e);
@@ -1026,8 +1714,8 @@ export function ChatPane({
               }}
               placeholder={
                 hasLlmToken
-                  ? "Ask the Workbench agent (Enter to send, Shift+Enter for newline)..."
-                  : "Draft your prompt — you'll be prompted for your personal LLM token on send..."
+                  ? "Ask the Workbench agent, type /skill-name, or paste a screenshot (Ctrl/Cmd+V)..."
+                  : "Draft your prompt or /skill-name — you'll be prompted for your personal LLM token on send..."
               }
               className="flex-1 resize-none rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
             />

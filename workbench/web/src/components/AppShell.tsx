@@ -2,6 +2,7 @@ import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useWorkbench } from "../context/WorkbenchContext";
 import { formatBytes } from "../utils/format";
+import { CommandPalette } from "./CommandPalette";
 import {
   AlertTriangleIcon,
   ArchiveIcon,
@@ -31,6 +32,8 @@ export function AppShell() {
     zipImportInitialFile,
     openZipImport,
     closeZipImport,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
   } = useWorkbench();
 
   const [privateBannerDismissed, setPrivateBannerDismissed] = useState(false);
@@ -123,6 +126,20 @@ export function AppShell() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700"
+              title="Open Command Palette (Cmd/Ctrl + K)"
+              aria-label="Open command palette"
+            >
+              <SearchIcon className="h-3.5 w-3.5 text-slate-400" />
+              <span className="hidden md:inline">Quick Jump...</span>
+              <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500 shadow-2xs">
+                ⌘K
+              </kbd>
+            </button>
+
             <button
               type="button"
               onClick={() => openZipImport(null)}
@@ -234,6 +251,11 @@ export function AppShell() {
         open={zipImportOpen}
         initialFile={zipImportInitialFile}
         onClose={closeZipImport}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
       />
     </div>
   );
